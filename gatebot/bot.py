@@ -104,12 +104,10 @@ def llm_config() -> dict[str, GeneralLlm | str | None]:
         default_model = "openrouter/openai/gpt-5.2"
         research_model = "openrouter/openai/gpt-5.2:online"
         parser_model = "openrouter/openai/gpt-5.2"
-    elif os.getenv("GEMINI_API_KEY"):
-        default_model = "gemini/gemini-flash-latest"
-        research_model = "gemini/gemini-flash-latest"
-        parser_model = "gemini/gemini-flash-lite-latest"
     else:
-        default_model = research_model = parser_model = "gemini/gemini-flash-latest"
+        # Free tier (checked in AI Studio 2026-11-29): Gemini 3.5 Flash Lite has 15 RPM /
+        # 500 requests per day; the "flash-latest" alias has 0 free quota, Flash models 20/day.
+        default_model = research_model = parser_model = "gemini/gemini-3.5-flash-lite"
 
     # GitHub Actions passes unset repository variables as "" -> treat empty as unset.
     default_model = os.getenv("BOT_MODEL") or default_model

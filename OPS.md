@@ -59,7 +59,7 @@ data/compare_summary.md 비교 요약
 | 상황 | 기본 모델 |
 |---|---|
 | `OPENROUTER_API_KEY` 있음(기증 크레딧) | `openrouter/openai/gpt-5.2`, 조사는 `:online` |
-| `GEMINI_API_KEY` 만 있음(무료) | `gemini/gemini-flash-latest`, 조사는 같은 모델 + Google 검색 연결, 파서는 `gemini-flash-lite-latest` |
+| `GEMINI_API_KEY` 만 있음(무료) | `gemini/gemini-3.5-flash-lite` 하나로 조사(Google 검색 연결)·예측·파싱. 무료 등급 한도 분당 15회·하루 500회(2026-11-29 AI Studio 확인). `flash-latest` 별칭은 무료 한도 0, Flash 계열은 하루 20회라 쓰지 않음 |
 
 `BOT_MODEL`, `BOT_RESEARCH_MODEL`, `BOT_PARSER_MODEL` 저장소 변수로 바꿀 수 있다. 크레딧을 받을 때 지원 모델 목록을 보고 정한다. **시즌 중 모델을 바꾸면 아래 변경 기록에 남긴다**(수상 시 봇 설명에 필요).
 
