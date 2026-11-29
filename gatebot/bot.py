@@ -135,8 +135,75 @@ def research_sources() -> list[str]:
         os.getenv("ASKNEWS_API_KEY") or (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"))
     )
     if mode == "auto":
-        return ["asknews", "llm"] if has_asknews else ["llm"]
+        # Search-grounded LLM notes only when grounding is actually available: the
+        # Gemini free tier rejects Google Search grounding (429, diagnosed 2026-11-29),
+        # and ungrounded model notes must not become quotable "evidence".
+        grounded = bool(os.getenv("OPENROUTER_API_KEY")) or (os.getenv("RESEARCH_GROUNDED") or "").lower() == "true"
+        out = ["asknews"] if has_asknews else []
+        out.append("gnews")
+        if grounded:
+            out.append("llm")
+        return out
     return [s.strip() for s in mode.split(",") if s.strip()]
+
+
+_GNEWS_LOCK = asyncio.Lock()
+
+
+def _gnews_fetch(query: str, limit: int) -> list[tuple[str, str, str, str]]:
+    """Google News RSS search (no key). Returns (date, source, title, link)."""
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+
+    import requests
+
+    url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+        {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    )
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (forecasting research bot)"}, timeout=30)
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    items = []
+    for it in root.findall("./channel/item")[:limit]:
+        items.append(
+            (
+                it.findtext("pubDate") or "",
+                it.findtext("source") or "",
+                (it.findtext("title") or "").strip(),
+                it.findtext("link") or "",
+            )
+        )
+    return items
+
+
+async def gnews_research(question_text: str, llm: GeneralLlm | None) -> str:
+    """Two short queries (written by the model, or cut from the question) -> recent headlines."""
+    queries: list[str] = []
+    if llm is not None:
+        try:
+            out = await call_llm(
+                llm,
+                "Write two short news search queries (3 to 6 words each, no quotes, one per line) "
+                f"that would find recent news relevant to this forecasting question:\n{question_text}",
+            )
+            queries = [q.strip(" -*0123456789.\"'") for q in out.splitlines() if q.strip()][:2]
+        except Exception as e:
+            logger.warning(f"query writing failed, using question text: {e}")
+    if not queries:
+        queries = [" ".join(question_text.split()[:10])]
+    seen, lines = set(), []
+    for q in queries:
+        async with _GNEWS_LOCK:
+            items = await asyncio.to_thread(_gnews_fetch, q, 8)
+            await asyncio.sleep(2)
+        for date, src, title, link in items:
+            if title in seen:
+                continue
+            seen.add(title)
+            lines.append(f"- {date} | {src} | {title}")
+    if not lines:
+        return ""
+    return "Recent news headlines (Google News search; headlines only, no article text):\n" + "\n".join(lines[:12])
 
 
 _ASKNEWS_LOCK = asyncio.Lock()
@@ -187,7 +254,7 @@ STRUCTURE = clean_indents(
     Write your answer in exactly this structure.
 
     EVIDENCE:
-    - "<a sentence copied word-for-word from the research or question text>" [source]
+    - "<a sentence or headline copied word-for-word from the research or question text>" [source]
     (2 to 6 quotes, at least one from the research. Copy exactly, one quote per line; do not paraphrase inside the quotation marks.)
 
     BASE RATE: <reference class> -> <number, e.g. '3 of 20 similar cases (15%)'>
@@ -289,6 +356,10 @@ class GateBot(ForecastBot):
                             "asknews/news-summaries", question.question_text
                         )
                         parts.append(f"## AskNews articles\n{txt}")
+                    elif src == "gnews":
+                        txt = await gnews_research(question.question_text, self.get_llm("parser", "llm"))
+                        if txt:
+                            parts.append(f"## News headlines\n{txt}")
                     elif src == "llm":
                         prompt = clean_indents(
                             f"""

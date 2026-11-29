@@ -25,7 +25,7 @@ data/compare_summary.md 비교 요약
 
 ### 문항 하나의 흐름
 
-1. 조사 1회: AskNews 최신 뉴스(1콜) + 검색 연결 LLM 메모. 두 봇이 같은 조사 결과를 쓴다(조사 차이를 없애 게이트 효과만 비교).
+1. 조사 1회: AskNews 최신 뉴스(키가 있을 때 1콜) + Google News RSS 검색 머리기사(키 불필요, 최대 12건) + 검색 연결 LLM 메모(OpenRouter 키가 있거나 `RESEARCH_GROUNDED=true` 일 때만). Gemini 무료 등급은 Google 검색 연결을 막으므로(2026-11-29 진단 워크플로로 확인) 무료 경로의 근거는 AskNews 와 머리기사뿐이다. 검색 없이 쓴 LLM 메모는 인용 근거가 되면 안 되므로 쓰지 않는다. 두 봇이 같은 조사 결과를 쓴다.
 2. 예측 표본 3개. 각 표본은 EVIDENCE(원문 인용) / BASE RATE / CRITERIA CHECK / REASONING / 최종 답 구조로 쓰게 한다.
 3. 게이트 검사
 
