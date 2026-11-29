@@ -56,7 +56,13 @@ def make_binary(qid=1):
 
 
 def run(bot, questions, fake):
-    bot.get_llm = lambda purpose="default", kind="llm": fake if kind == "llm" else "fake-model"
+    def get_llm(purpose="default", kind=None):
+        # same contract as forecasting-tools: only None, "llm", "string_name"
+        if kind not in (None, "llm", "string_name"):
+            raise ValueError(f"Unknown guarantee_type: {kind}")
+        return "fake-model" if kind == "string_name" else fake
+
+    bot.get_llm = get_llm
     GateBot._research_cache.clear()
     return asyncio.run(bot.forecast_questions(questions, return_exceptions=True))
 

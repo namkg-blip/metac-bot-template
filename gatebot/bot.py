@@ -749,7 +749,7 @@ class GateBot(ForecastBot):
             "n_failed": sum(not s.passed for s in log.samples),
             "fallback_applied": int(log.fallback_applied),
             "gate_findings": ",".join(g for g in failed_gates if g),
-            "models": str(self.get_llm("default", "model_name")),
+            "models": str(self.get_llm("default", "string_name")),
             "cost_usd": round(report.price_estimate or 0, 4),
             "published": int(published),
         }

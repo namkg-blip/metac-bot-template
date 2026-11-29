@@ -268,9 +268,11 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
                 r = reports[0]
                 if isinstance(r, BaseException):
                     raise r
+                row = bot.ledger_row(r, tid, False)  # built before publishing so a bookkeeping bug cannot hide a publish
                 if publish_on:
                     await publish(r, bot.metaculus_client)
-                append_rows([bot.ledger_row(r, tid, publish_on)], ledger_path)
+                    row["published"] = 1
+                append_rows([row], ledger_path)
                 ok += 1
                 logger.info(f"[{bot.bot_label}] done {q.page_url} (published={publish_on})")
             except Exception as e:  # recorded, run continues with the next question
