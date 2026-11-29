@@ -32,4 +32,8 @@
 | 가을 시즌 공개 문항 209 | 수치 | T | "View Questions (209)" | 확인됨 (11-29 열람 시점) |
 | 한국 Ramp 수취 가능 | 규칙 | P | "International payments in USD" 목록에 "South Korea", "International payments in FX" 목록에 "South Korea (KRW)" | 확인됨 |
 | litellm 1.107.0 악성 | 공지 | R 댓글 | "litellm==1.107.0 went up on PyPI on Oct 21, 2026 with credential-stealing malware and a backdoor." | 확인됨 |
+| 보관 기준 1,000자 (Fall 공지) / 500자 (Resources 2026-09 수정) | 규칙 | A, R | A: "bot comments that are more than 30 days old and over 1,000 characters are now archived once per day" / R: "more than 30 days old and over 500 characters are archived once per day" | 확인됨 (두 문서가 다름, 최신 R 기준 500자) |
+| 예전 1.5시간, Actions 지연으로 3시간 | 공지 | R 댓글 | "we will be setting questions to be open for 3hr rather than 1.5hr. This should cover the delay Github actions has had recently." | 확인됨 (댓글란, 사용자 Chrome 열람) |
+| 가을 시즌 2026-09-28 시작, 2027-01-06 종료 | 일정 | T, A | T: "Started ... Closes Sep 28 2026 Jan 06 2027" / A: "New questions for the Fall Bot Tournament will start opening on September 28, 2026." | 확인됨 |
+| litellm 악성 버전 노출 시간 | 공지 | R 댓글 | "It was live for about 1h45m (11:39-13:23 UTC) before PyPI pulled it." | 확인됨 (댓글란) |
 | 긴 봇 댓글은 스팸 취급 가능 | 경고 | Metaculus 봇 설정 화면 | "Long bot comments that don't add value will be considered spam ... Private comments are fine within reasonable limits." | 확인됨 (11-29 봇 생성 화면) |

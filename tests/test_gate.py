@@ -120,8 +120,93 @@ def test_parsers():
 
 
 def test_fallbacks():
-    assert fallback.shrink_binary(0.9) == 0.5 + 0.6 * 0.4
+    assert abs(fallback.shrink_binary(0.5) - 0.5) < 1e-12
+    assert 0.03 < fallback.shrink_binary(0.03) < 0.1
+    assert 0.5 < fallback.shrink_binary(0.9) < 0.9
     m = fallback.mix_mc({"A": 1.0, "B": 0.0})
     assert abs(sum(m.values()) - 1) < 1e-9 and m["B"] > 0
-    w = fallback.widen_numeric([(0.1, 2), (0.5, 5), (0.9, 8)], 0, 10, False, False)
-    assert w[0][1] < 2 and w[-1][1] > 8 and w[0][1] >= 0 and w[-1][1] <= 10
+
+
+# ---- regression tests from inspection r1 -------------------------------------
+
+def _ev(quote, extra=""):
+    return f'EVIDENCE:\n- "{quote}" [Reuters]\nBASE RATE: 30%\n{extra}'
+
+
+def test_truncated_number_is_fabrication():
+    assert not g_nofab(_ev("The central bank held its policy rate at 4.2"), RESEARCH).ok
+
+
+def test_sign_flip_is_fabrication():
+    src = "Output fell -2.5% in October according to the agency report published today. " * 5
+    assert g_nofab(_ev("Output fell -2.5% in October"), src).ok
+    assert not g_nofab(_ev("Output fell +2.5% in October"), src).ok
+
+
+def test_short_ellipsis_fragment_checked():
+    q = "Officials said further cuts depend ... 9.99% ... before March 2027."
+    assert not g_nofab(_ev(q), RESEARCH).ok
+
+
+def test_symbol_only_quote_rejected():
+    assert not g_nofab(_ev("------------"), RESEARCH).ok
+
+
+def test_question_only_quote_not_enough():
+    qtext = "Will the central bank cut its policy rate below 4.25 percent before April 2027?"
+    f = g_nofab(_ev(qtext), RESEARCH, qtext)
+    assert not f.ok and "only question" in f.detail
+
+
+def test_inner_quotes_kept():
+    src = 'Powell said "no rush" today when asked about cuts in the next meeting. ' * 4
+    assert g_nofab(_ev('Powell said "no rush" today when asked about cuts'), src).ok
+
+
+def test_clock_time_and_url_not_required():
+    crit = "Resolves Yes if announced by 23:59 UTC on 2026-12-31 per https://example.org/page/38928."
+    dates, nums = criteria_must_tokens(crit)
+    assert {d.isoformat() for d in dates} == {"2026-12-31"}
+    assert nums == []
+
+
+def test_iso_datetime_recognised():
+    dates, _ = criteria_must_tokens("Closes 2026-12-31T23:59:00Z.")
+    assert {d.isoformat() for d in dates} == {"2026-12-31"}
+
+
+def test_answer_lines_do_not_count_for_criteria():
+    crit = "Resolves Yes if inflation is above 35% on 2027-01-31."
+    txt = "CRITERIA CHECK:\n- inflation on 2027-01-31 -> unknown\nProbability: 35%"
+    f = g_noloss(txt, crit)
+    assert not f.ok and "35%" in f.items
+
+
+def test_single_digit_threshold():
+    _, nums = criteria_must_tokens("Resolves Yes if at least 3 countries sign; below 4.25% does not count.")
+    assert "3" in nums and "4" not in nums
+
+
+def test_placeholder_inside_quote_ok():
+    txt = 'EVIDENCE:\n- "The launch date is TBD according to the company." [x]\nBASE RATE: 10%'
+    assert g_empty(txt).ok
+    assert not g_empty(txt + "\nProbability: ZZ%").ok
+
+
+def test_base_rate_on_next_line():
+    assert g_base("## BASE RATE\nabout 3 of 20 similar cases\nCRITERIA CHECK:").ok
+
+
+def test_discrete_repeated_values_allowed():
+    assert g_range_numeric([(0.1, 1), (0.5, 1), (0.9, 2)], 0, 4, False, False).ok
+    assert not g_range_numeric([(0.1, 2), (0.5, 2), (0.9, 2)], 0, 4, False, False).ok
+
+
+def test_mc_option_prefix_names():
+    assert parse_mc("Option A: 60%\nOption B: 40%", ["Option A", "Option B"]) == {"Option A": 0.6, "Option B": 0.4}
+
+
+def test_numeric_last_block_and_units():
+    txt = "draft Percentile 10: 5 million\n...\nPercentile 10: 1\nPercentile 50: 2\nPercentile 90: 3"
+    assert parse_numeric(txt) == [(0.1, 1.0), (0.5, 2.0), (0.9, 3.0)]
+    assert parse_numeric("Percentile 10: 1.5 B\nPercentile 50: 2 B\nPercentile 90: 3 B") is None

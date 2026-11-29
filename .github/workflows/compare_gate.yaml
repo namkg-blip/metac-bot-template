@@ -6,7 +6,7 @@ on:
     - cron: "30 3 * * 1" # weekly, Monday 03:30 UTC
 
 concurrency:
-  group: forecast-bots
+  group: compare-gate
   cancel-in-progress: false
 
 permissions:
@@ -33,12 +33,15 @@ jobs:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE || secrets.METACULUS_TOKEN2 }}
       - name: Commit results
+        if: always()
         run: |
           if [ -n "$(git status --porcelain data)" ]; then
             git config user.name "forecast-bot"
             git config user.email "forecast-bot@users.noreply.github.com"
             git add data
             git commit -m "compare: gate vs no-gate $(date -u +%Y-%m-%d)"
-            git pull --rebase --autostash
-            git push
+            for i in 1 2 3; do
+              git pull --rebase --autostash && git push && break
+              sleep 10
+            done
           fi

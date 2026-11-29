@@ -17,8 +17,8 @@ permissions:
 
 jobs:
   forecast:
-    # Kill switch: set repository variable BOTS_ENABLED to "false" to pause without editing code.
-    if: vars.BOTS_ENABLED != 'false'
+    # Runs only when repository variable BOTS_ENABLED is exactly "true" (fail closed).
+    if: vars.BOTS_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -50,6 +50,7 @@ jobs:
           RESEARCH_MODE: ${{ vars.RESEARCH_MODE || 'auto' }}
           LLM_RPM: ${{ vars.LLM_RPM || '8' }}
           SAMPLES_PER_QUESTION: ${{ vars.SAMPLES_PER_QUESTION || '3' }}
+          DISABLE_NOGATE_BOT: ${{ vars.DISABLE_NOGATE_BOT }}
       - name: Commit ledger
         if: always()
         run: |
@@ -58,6 +59,8 @@ jobs:
             git config user.email "forecast-bot@users.noreply.github.com"
             git add data
             git commit -m "ledger: forecasts $(date -u +%Y-%m-%dT%H:%MZ)"
-            git pull --rebase --autostash
-            git push
+            for i in 1 2 3; do
+              git pull --rebase --autostash && git push && break
+              sleep 10
+            done
           fi

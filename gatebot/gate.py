@@ -8,8 +8,8 @@ Checks
   G-NOFAB   every quoted evidence sentence must exist in the research text the
             bot actually retrieved (zero fabricated quotes), and at least one
             quote is required when research is non-empty.
-  G-NOLOSS  key tokens of the resolution criteria (dates, thresholds, numbers,
-            quoted terms) must be addressed in the rationale (zero dropped
+  G-NOLOSS  key tokens of the resolution criteria (dates and numeric thresholds;
+            clock times and URLs ignored) must be addressed in the rationale (zero dropped
             conditions).
   G-BASE    the rationale must state a base rate with a number.
   G-RANGE   the probability/distribution must satisfy range and sum rules.
@@ -114,9 +114,6 @@ _NEXT_HEADER = re.compile(
     r"^\s*(?:#+\s*)?\**\s*(BASE RATE|CRITERIA CHECK|REASONING|ANALYSIS|PROBABILITY|FINAL|PERCENTILE|OPTION)",
     re.I | re.M,
 )
-_QUOTED = re.compile(r'"([^"\n]{12,600})"')
-
-
 def evidence_block(rationale: str) -> str:
     text = normalize_quotes_only(rationale)
     m = _EVIDENCE_HEADER.search(text)
@@ -134,42 +131,72 @@ def normalize_quotes_only(text: str) -> str:
 
 
 def extract_quotes(rationale: str) -> list[str]:
-    return [q.strip() for q in _QUOTED.findall(evidence_block(rationale))]
-
-
-def quote_in_source(quote: str, source_norm: str, source_alnum: str) -> bool:
-    """Exact match after normalisation. An ellipsis ('...' or '[...]') splits the
-    quote into fragments; each fragment of 3+ words must appear in the source.
-    No fuzzy matching: changing one word or number counts as fabrication."""
-    q = normalize(quote).strip(" .,;:")
-    if not q:
-        return True
-    if q in source_norm:
-        return True
-    fragments = [f for f in re.split(r"\[?\.\.\.\]?", q) if f.strip()]
-    for frag in fragments:
-        fa = _alnum(frag)
-        if len(fa.split()) < 3:
+    """Every EVIDENCE line that contains a double quote yields one quote: the text
+    between its first and last double quote (inner quotes kept, any length)."""
+    out = []
+    for line in evidence_block(rationale).splitlines():
+        if line.count('"') < 2:
             continue
-        if fa not in source_alnum:
+        i, j = line.index('"'), line.rindex('"')
+        out.append(line[i + 1 : j].strip())
+    return out
+
+
+# Tokens keep signs, currency and percent, so "-2.5%" != "+2.5%" and "4.2" != "4.25".
+_TOKEN = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)*|[%$€£+\-]")
+
+
+def tokens(text: str) -> list[str]:
+    t = normalize(text).replace(" percent", "%").replace(" per cent", "%")
+    return [x.replace(",", "") for x in _TOKEN.findall(t)]
+
+
+def _contains(seq: list[str], sub: list[str]) -> bool:
+    if not sub:
+        return False
+    n = len(sub)
+    first = sub[0]
+    for i, tok in enumerate(seq):
+        if tok == first and seq[i : i + n] == sub:
+            return True
+    return False
+
+
+def quote_in_source(quote: str, source_tokens: list[str]) -> bool:
+    """Exact token-sequence match, no fuzzy matching: changing one word, digit,
+    sign or unit counts as fabrication. An ellipsis splits the quote into
+    fragments and EVERY fragment with any word or number must match. A quote
+    with no words or numbers at all is rejected."""
+    frags = [f for f in re.split(r"\[?\.\.\.\]?|…", normalize_quotes_only(quote)) if f.strip()]
+    checked = 0
+    for frag in frags:
+        ft = tokens(frag)
+        if not any(t[0].isalnum() for t in ft):
+            continue
+        checked += 1
+        if not _contains(source_tokens, ft):
             return False
-    return any(len(_alnum(f).split()) >= 3 for f in fragments)
+    return checked > 0
 
 
-def g_nofab(rationale: str, research: str) -> GateFinding:
+def g_nofab(rationale: str, research: str, question_text: str = "") -> GateFinding:
+    """Zero fabricated quotes. When research exists, at least one quote must come
+    from the research itself (quoting only the question text is not evidence)."""
     quotes = extract_quotes(rationale)
     has_research = len(normalize(research)) >= 200
-    if not has_research:
-        return GateFinding("G-NOFAB", True, "no research text; quote check skipped")
+    rt, qt = tokens(research), tokens(question_text)
     if not quotes:
-        return GateFinding("G-NOFAB", False, "EVIDENCE block has no quoted sentences")
-    sn, sa = normalize(research), _alnum(research)
-    missing = [q[:80] for q in quotes if not quote_in_source(q, sn, sa)]
+        if has_research:
+            return GateFinding("G-NOFAB", False, "EVIDENCE block has no quoted sentences")
+        return GateFinding("G-NOFAB", True, "no research and no quotes")
+    from_research = [q for q in quotes if quote_in_source(q, rt)]
+    from_question = [q for q in quotes if q not in from_research and quote_in_source(q, qt)]
+    missing = [q[:80] for q in quotes if q not in from_research and q not in from_question]
     if missing:
-        return GateFinding(
-            "G-NOFAB", False, f"{len(missing)}/{len(quotes)} quotes not in research", missing
-        )
-    return GateFinding("G-NOFAB", True, f"{len(quotes)} quotes grounded")
+        return GateFinding("G-NOFAB", False, f"{len(missing)}/{len(quotes)} quotes not in research", missing)
+    if has_research and not from_research:
+        return GateFinding("G-NOFAB", False, "no quote comes from the research (only question text quoted)")
+    return GateFinding("G-NOFAB", True, f"{len(from_research)} research quotes, {len(from_question)} question quotes, all grounded")
 
 
 # ----------------------------------------------------------------- G-NOLOSS
@@ -179,7 +206,7 @@ _MONTHS = (
     "jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
 )
 _DATE_PATTERNS = [
-    re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b"),
+    re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)"),  # also matches 2026-12-31T23:59Z
     re.compile(rf"\b({_MONTHS})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b", re.I),
     re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTHS})\.?,?\s+(\d{{4}})\b", re.I),
 ]
@@ -227,8 +254,25 @@ def _num_value(tok: str) -> float | None:
         return None
 
 
-def criteria_must_tokens(criteria_text: str, limit: int = 12) -> tuple[set[date], list[str]]:
-    """Dates and numeric thresholds a rationale must engage with."""
+_URL = re.compile(r"https?://\S+|www\.\S+")
+_TIME = re.compile(r"T?\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:Z|UTC|GMT|[ap]\.?m\.?)?", re.I)
+_SMALL_THRESHOLD = re.compile(
+    r"\b(?:at least|at most|more than|fewer than|less than|greater than|below|above|over|under|exceeds?|reach(?:es)?)\s+(\d)(?![\d.,])(?!\s*%)",
+    re.I,
+)
+_ANSWER_LINE = re.compile(r"^\s*(?:[-*]\s*)?(?:percentile\s*\d+|probability)\s*[:=].*$", re.I | re.M)
+
+
+def _clean(text: str) -> str:
+    """Drop URLs and clock times so their digits are not read as conditions."""
+    text = normalize_quotes_only(text).replace(" percent", "%").replace(" per cent", "%")
+    text = _URL.sub(" ", text)
+    return _TIME.sub(" ", text)
+
+
+def criteria_must_tokens(criteria_text: str) -> tuple[set[date], list[str]]:
+    """Dates and numeric thresholds a rationale must engage with (no cap on count)."""
+    criteria_text = _clean(criteria_text)
     dates = _dates_in(criteria_text)
     date_spans = set()
     for pat in _DATE_PATTERNS:
@@ -246,17 +290,23 @@ def criteria_must_tokens(criteria_text: str, limit: int = 12) -> tuple[set[date]
             nums.append(tok)  # bare years still matter ("in 2027")
         elif v not in (0, 1) and tok not in nums:
             nums.append(tok)
-    # drop URL fragments and IDs that are obviously not conditions
+    for m in _SMALL_THRESHOLD.finditer(criteria_text):
+        if m.group(1) not in nums:
+            nums.append(m.group(1))
+    # drop long IDs that are obviously not conditions
     nums = [n for n in nums if len(re.sub(r"\D", "", n)) <= 12]
-    return dates, nums[:limit]
+    return dates, nums
 
 
 def g_noloss(rationale: str, criteria_text: str) -> GateFinding:
     dates, nums = criteria_must_tokens(criteria_text)
     if not dates and not nums:
         return GateFinding("G-NOLOSS", True, "no dated/numeric conditions in criteria")
+    # final-answer lines (Probability / Percentile) do not count as addressing a condition
+    rationale = _clean(_ANSWER_LINE.sub(" ", rationale))
     r_dates = _dates_in(rationale)
     r_vals = {v for v in (_num_value(t) for t in _NUMBER.findall(rationale)) if v is not None}
+    r_vals |= {float(t) for t in re.findall(r"(?<![\w.])\d(?![\w.])", rationale)}
     r_years = {d.year for d in r_dates}
     missing: list[str] = []
     for d in sorted(dates):
@@ -279,17 +329,20 @@ def g_noloss(rationale: str, criteria_text: str) -> GateFinding:
 
 # ------------------------------------------------------------------- G-BASE
 
-_BASE_LINE = re.compile(r"^\s*(?:[-*]\s*)?\**\s*BASE RATE\**\s*[:\-](.+)$", re.I | re.M)
+_BASE_HEAD = re.compile(r"^\s*(?:[-*#]+\s*)?\**\s*BASE RATE\**\s*[:\-]?", re.I | re.M)
 
 
 def g_base(rationale: str) -> GateFinding:
-    m = _BASE_LINE.search(normalize_quotes_only(rationale))
+    text = normalize_quotes_only(rationale)
+    m = _BASE_HEAD.search(text)
     if not m:
         return GateFinding("G-BASE", False, "no 'BASE RATE:' line")
-    line = m.group(1)
-    if not re.search(r"\d", line):
-        return GateFinding("G-BASE", False, "base rate line has no number")
-    return GateFinding("G-BASE", True, line.strip()[:120])
+    after = text[m.end():]
+    nxt = _NEXT_HEADER.search(after)
+    body = (after[: nxt.start()] if nxt and nxt.start() > 0 else after)[:400]
+    if not re.search(r"\d", body):
+        return GateFinding("G-BASE", False, "base rate has no number")
+    return GateFinding("G-BASE", True, " ".join(body.split())[:120])
 
 
 # ------------------------------------------------------------------ G-EMPTY
@@ -301,9 +354,13 @@ _PLACEHOLDERS = [
 
 
 def g_empty(rationale: str) -> GateFinding:
+    """Placeholders outside quoted evidence (a source may legitimately say 'TBD')."""
+    text = normalize_quotes_only(rationale)
+    for q in extract_quotes(rationale):
+        text = text.replace(q, " ")
     hits = []
     for p in _PLACEHOLDERS:
-        hits += re.findall(p, rationale)
+        hits += re.findall(p, text)
     if hits:
         return GateFinding("G-EMPTY", False, "placeholders left", sorted(set(hits)))
     return GateFinding("G-EMPTY", True, "")
@@ -349,8 +406,9 @@ def g_range_numeric(
     vs = [v for _, v in pcts]
     if ps != sorted(ps) or len(set(ps)) != len(ps):
         return GateFinding("G-RANGE", False, "percentile levels not increasing")
-    if any(b <= a for a, b in zip(vs, vs[1:])):
-        return GateFinding("G-RANGE", False, "percentile values not strictly increasing")
+    # discrete questions may repeat integers between percentiles; decreasing never allowed
+    if any(b < a for a, b in zip(vs, vs[1:])) or vs[0] == vs[-1]:
+        return GateFinding("G-RANGE", False, "percentile values decrease or are all equal")
     if not open_lower and vs[0] < lower:
         return GateFinding("G-RANGE", False, f"value {vs[0]} below closed lower bound {lower}")
     if not open_upper and vs[-1] > upper:
@@ -366,10 +424,11 @@ def run_gate(
     research: str,
     criteria_text: str,
     range_finding: GateFinding,
+    question_text: str = "",
 ) -> GateResult:
     return GateResult(
         [
-            g_nofab(rationale, research),
+            g_nofab(rationale, research, question_text),
             g_noloss(rationale, criteria_text),
             g_base(rationale),
             range_finding,

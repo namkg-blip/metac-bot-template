@@ -111,9 +111,10 @@ def llm_config() -> dict[str, GeneralLlm | str | None]:
     else:
         default_model = research_model = parser_model = "gemini/gemini-flash-latest"
 
-    default_model = os.getenv("BOT_MODEL", default_model)
-    research_model = os.getenv("BOT_RESEARCH_MODEL", research_model)
-    parser_model = os.getenv("BOT_PARSER_MODEL", parser_model)
+    # GitHub Actions passes unset repository variables as "" -> treat empty as unset.
+    default_model = os.getenv("BOT_MODEL") or default_model
+    research_model = os.getenv("BOT_RESEARCH_MODEL") or research_model
+    parser_model = os.getenv("BOT_PARSER_MODEL") or parser_model
 
     research_kwargs: dict = {}
     if research_model.startswith("gemini/"):
@@ -131,13 +132,22 @@ def llm_config() -> dict[str, GeneralLlm | str | None]:
 
 
 def research_sources() -> list[str]:
-    mode = os.getenv("RESEARCH_MODE", "auto").lower()
+    mode = (os.getenv("RESEARCH_MODE") or "auto").lower()
     has_asknews = bool(
         os.getenv("ASKNEWS_API_KEY") or (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"))
     )
     if mode == "auto":
         return ["asknews", "llm"] if has_asknews else ["llm"]
     return [s.strip() for s in mode.split(",") if s.strip()]
+
+
+_ASKNEWS_LOCK = asyncio.Lock()
+_ASKNEWS_LAST = 0.0
+
+
+class ResearchUnavailable(RuntimeError):
+    """Every research source failed. The question is skipped this run (nothing is
+    published) and retried on the next scheduled run while it is still open."""
 
 
 async def asknews_latest(query: str, n_articles: int = 8) -> str:
@@ -148,13 +158,24 @@ async def asknews_latest(query: str, n_articles: int = 8) -> str:
     """
     from asknews_sdk import AsyncAskNewsSDK
 
+    global _ASKNEWS_LAST
     s = AskNewsSearcher()  # reads ASKNEWS_* env and validates credentials
-    async with AsyncAskNewsSDK(
-        client_id=s.client_id, client_secret=s.client_secret, api_key=s.api_key, scopes={"news"}
-    ) as ask:
-        resp = await ask.news.search_news(
-            query=query, n_articles=n_articles, return_type="both", strategy="latest news"
-        )
+    async with _ASKNEWS_LOCK:
+        # free tier: about 1 call per 10 seconds
+        wait = 12 - (time.monotonic() - _ASKNEWS_LAST)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        async with AsyncAskNewsSDK(
+            client_id=s.client_id, client_secret=s.client_secret, api_key=s.api_key, scopes={"news"}
+        ) as ask:
+            resp = await ask.news.search_news(
+                query=query,
+                n_articles=n_articles,
+                return_type="both",
+                strategy="latest news",
+                try_cache="1h",
+            )
+        _ASKNEWS_LAST = time.monotonic()
     arts = resp.as_dicts
     if not arts:
         return "No articles were found."
@@ -169,7 +190,7 @@ STRUCTURE = clean_indents(
 
     EVIDENCE:
     - "<a sentence copied word-for-word from the research or question text>" [source]
-    (2 to 6 quotes. Copy exactly; do not paraphrase inside the quotation marks. If the research is empty, write NONE.)
+    (2 to 6 quotes, at least one from the research. Copy exactly, one quote per line; do not paraphrase inside the quotation marks.)
 
     BASE RATE: <reference class> -> <number, e.g. '3 of 20 similar cases (15%)'>
 
@@ -290,14 +311,15 @@ class GateBot(ForecastBot):
                 except Exception as e:  # one source failing must not kill the question
                     logger.warning(f"research source {src} failed for {question.page_url}: {e}")
             research = "\n\n".join(parts)
+            if len(research.strip()) < 200:
+                # fail closed: never forecast without retrieved evidence
+                raise ResearchUnavailable(f"all research sources failed for {question.page_url}")
             async with self._research_lock:
                 self._research_cache[key] = research
             return research
 
     # ------------------------------------------------------------ gate core
 
-    def _gate_source(self, q: MetaculusQuestion, research: str) -> str:
-        return f"{research}\n\n{_question_block(q)}"
 
     def _log(self, q: MetaculusQuestion) -> QuestionGateLog:
         key = q.id_of_question or 0
@@ -308,8 +330,9 @@ class GateBot(ForecastBot):
         llm = self.get_llm("default", "llm")
         text = await call_llm(llm, prompt)
         value, rng = await parse_and_range(text)
-        g1 = run_gate(text, self._gate_source(q, research), _criteria_text(q), rng)
+        g1 = run_gate(text, research, _criteria_text(q), rng, _question_block(q))
         final_text, final_value, g_final, retry_ok = text, value, g1, False
+        retry_note = ""
 
         if not g1.ok and self.gate_enabled:
             retry_prompt = clean_indents(
@@ -327,10 +350,27 @@ class GateBot(ForecastBot):
             )
             text2 = await call_llm(llm, retry_prompt)
             value2, rng2 = await parse_and_range(text2)
-            g2 = run_gate(text2, self._gate_source(q, research), _criteria_text(q), rng2)
+            g2 = run_gate(text2, research, _criteria_text(q), rng2, _question_block(q))
             if value2 is not None:
                 final_text, final_value, g_final = text2, value2, g2
-            retry_ok = g2.ok
+                retry_ok = g2.ok
+                retry_note = f"retry: {g2.summary()}"
+            else:
+                retry_note = "retry could not be parsed; first draft kept"
+        elif value is None and not self.gate_enabled:
+            # Both bots get one retry when the final answer cannot be read at all, so a
+            # format failure is not what separates them. Only the gated bot retries on
+            # evidence findings.
+            text2 = await call_llm(
+                llm,
+                f"{prompt}\n\n---\nYour previous answer could not be read: {rng.detail}. "
+                f"Rewrite it and end with the final answer lines exactly as specified.\n"
+                f"Previous answer:\n{text}",
+            )
+            value2, _ = await parse_and_range(text2)
+            if value2 is not None:
+                final_text, final_value = text2, value2
+                retry_note = "format retry (answer unreadable on first try)"
 
         if final_value is None:
             raise ValueError(f"could not parse a forecast; gate: {g_final.summary()}")
@@ -340,15 +380,16 @@ class GateBot(ForecastBot):
             passed_first=g1.ok,
             passed_retry=retry_ok,
             first=g1.summary(),
-            final=g_final.summary(),
+            final=retry_note or g_final.summary(),
         )
         self._log(q).samples.append(rec)
-        status = (
-            "PASS" if g1.ok else ("PASS after retry" if retry_ok else "FAIL")
-        ) if self.gate_enabled else f"shadow: {g1.summary()}"
-        note = f"\n\nREVIEW GATE ({'enforced' if self.gate_enabled else 'shadow only'}): {status}"
-        if not g1.ok:
-            note += f"\nfirst draft: {g1.summary()}"
+        if self.gate_enabled:
+            status = "PASS" if g1.ok else ("PASS after retry" if retry_ok else "FAIL (excluded from the aggregate)")
+        else:
+            status = f"shadow only, not acted on: {g1.summary()}"
+        note = f"\n\nREVIEW GATE ({'enforced' if self.gate_enabled else 'shadow'}): {status}"
+        if not g1.ok and self.gate_enabled:
+            note += f"\nfirst draft: {g1.summary()}\n{retry_note}"
         return final_value, final_text + note
 
     # ------------------------------------------------------------- binary
@@ -424,10 +465,17 @@ class GateBot(ForecastBot):
             rng = g_range_mc(probs, question.options)
             if probs is None or set(probs) != set(question.options):
                 return None, rng
-            s = sum(probs.values()) or 1.0
-            pol = PredictedOptionList(
-                predicted_options=[PredictedOption(option_name=k, probability=v / s) for k, v in probs.items()]
-            )
+            if not rng.ok:
+                # do not silently renormalise a bad sum: the published value must match the rationale
+                return None, rng
+            try:
+                pol = PredictedOptionList(
+                    predicted_options=[PredictedOption(option_name=k, probability=v) for k, v in probs.items()]
+                )
+            except Exception as e:
+                rng.ok = False
+                rng.detail = f"option list rejected: {e}"[:200]
+                return None, rng
             return pol, rng
 
         value, text = await self._sample(question, prompt, research, parse_and_range)
@@ -489,7 +537,10 @@ class GateBot(ForecastBot):
         upper = question.upper_bound.timestamp() if is_date else question.upper_bound
 
         async def parse_and_range(text: str):
-            pcts = parse_date_percentiles(text) if is_date else parse_numeric(text)
+            try:
+                pcts = parse_date_percentiles(text) if is_date else parse_numeric(text)
+            except ValueError:  # e.g. an impossible calendar date such as 2027-02-30
+                pcts = None
             if pcts is None and not is_date:
                 try:
                     pl = await structure_output(text, list[Percentile], model=self.get_llm("parser", "llm"))
@@ -503,6 +554,7 @@ class GateBot(ForecastBot):
                 dist = NumericDistribution.from_question(
                     [Percentile(percentile=p, value=v) for p, v in pcts], question
                 )
+                dist.get_cdf()  # build the 201-point CDF now so one bad sample cannot crash aggregation
             except Exception as e:
                 rng.ok = False
                 rng.detail = f"distribution rejected: {e}"[:200]
@@ -523,44 +575,53 @@ class GateBot(ForecastBot):
 
     # -------------------------------------------------------- aggregation
 
+    @staticmethod
+    def _method(question) -> str:
+        if isinstance(question, MultipleChoiceQuestion):
+            return "per-option mean"
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            return "pointwise median of the CDFs"
+        return "median"
+
     async def _aggregate_predictions(self, predictions, question: MetaculusQuestion):
         log = self._log(question)
+        how = self._method(question)
         if not self.gate_enabled:
-            log.aggregation = "median of all samples (gate in shadow mode)"
+            log.aggregation = f"{how} of all {len(predictions)} samples (gate in shadow mode, not acted on)"
             return await super()._aggregate_predictions(predictions, question)
 
-        status = {id(s.value): s.passed for s in log.samples}
-        passing = [p for p in predictions if status.get(id(p), False)]
+        # Match by object identity, consuming one record per prediction, so two samples
+        # that happen to share the same float object are still counted separately.
+        pool = [(s.value, s.passed) for s in log.samples]
+        passing = []
+        for p in predictions:
+            for i, (v, ok) in enumerate(pool):
+                if v is p:
+                    if ok:
+                        passing.append(p)
+                    pool.pop(i)
+                    break
         if passing:
-            log.aggregation = f"median of {len(passing)}/{len(predictions)} samples that passed the gate"
+            log.aggregation = f"{how} of the {len(passing)} of {len(predictions)} samples that passed the gate"
             return await super()._aggregate_predictions(passing, question)
 
         log.fallback_applied = True
         agg = await super()._aggregate_predictions(predictions, question)
         if isinstance(question, BinaryQuestion):
             new = fallback.shrink_binary(float(agg))
-            log.aggregation = f"no sample passed; median {float(agg):.3f} shrunk to {new:.3f}"
+            log.aggregation = (
+                f"no sample passed; {how} {float(agg):.3f} pulled toward 50% in log-odds "
+                f"(x{fallback.SHRINK_LOGODDS}) to {new:.3f}"
+            )
             return new
         if isinstance(question, MultipleChoiceQuestion):
             probs = {o.option_name: o.probability for o in agg.predicted_options}
             mixed = fallback.mix_mc(probs)
-            log.aggregation = "no sample passed; median mixed 30% with uniform"
+            log.aggregation = f"no sample passed; {how} mixed {int(fallback.MIX_UNIFORM_MC * 100)}% with uniform"
             return PredictedOptionList(
                 predicted_options=[PredictedOption(option_name=k, probability=v) for k, v in mixed.items()]
             )
-        if isinstance(question, (NumericQuestion, DateQuestion)):
-            pcts = [(p.percentile, p.value) for p in agg.declared_percentiles]
-            lo = question.lower_bound.timestamp() if isinstance(question, DateQuestion) else question.lower_bound
-            hi = question.upper_bound.timestamp() if isinstance(question, DateQuestion) else question.upper_bound
-            wide = fallback.widen_numeric(pcts, lo, hi, question.open_lower_bound, question.open_upper_bound)
-            log.aggregation = "no sample passed; median distribution widened 30%"
-            try:
-                return NumericDistribution.from_question(
-                    [Percentile(percentile=p, value=v) for p, v in wide], question
-                )
-            except Exception:
-                log.aggregation += " (widening rejected, kept median)"
-                return agg
+        log.aggregation = f"no sample passed; {how} of all samples kept unchanged (no numeric adjustment)"
         return agg
 
     # ------------------------------------------------------------ comment
@@ -570,28 +631,38 @@ class GateBot(ForecastBot):
             question, research_prediction_collections, aggregated_prediction, final_cost, time_spent_in_minutes
         )
         log = self._log(question)
+        n = len(log.samples)
         lines = [
             "# REVIEW GATE",
-            f"Mode: {'enforced' if self.gate_enabled else 'shadow only (this bot ignores the gate)'}",
-            "Checks: G-NOFAB quotes exist in retrieved research; G-NOLOSS criteria dates/thresholds addressed; "
-            "G-BASE base rate stated; G-RANGE probability rules; G-EMPTY no placeholders.",
+            f"Mode: {'enforced' if self.gate_enabled else 'shadow only (this bot records the gate but ignores it)'}",
+            "Checks (string and number tests, no model judge): G-NOFAB every quoted sentence appears verbatim "
+            "in the retrieved research or question text, and at least one comes from the research; G-NOLOSS "
+            "every date and numeric threshold in the resolution criteria is mentioned; G-BASE a base rate with a "
+            "number; G-RANGE probability and distribution rules; G-EMPTY no template placeholders. These checks do "
+            "not verify the research itself against the outside world.",
+            f"Samples: {n}; passed first try {sum(s.passed_first for s in log.samples)}; "
+            f"passed after retry {sum((not s.passed_first) and s.passed_retry for s in log.samples)}; "
+            f"failed {sum(not s.passed for s in log.samples)}. Each forecaster rationale above ends with its own gate result.",
+            f"Aggregation: {log.aggregation}",
         ]
-        for i, s in enumerate(log.samples, 1):
-            lines.append(
-                f"- sample {i}: first try {s.first}"
-                + ("" if s.passed_first or not self.gate_enabled else f"; after retry {s.final}")
-            )
-        lines.append(f"Aggregation: {log.aggregation}")
-        return base + "\n\n" + "\n".join(lines)
+        text = base + "\n\n" + "\n".join(lines)
+        limit = 140000
+        if len(text) > limit:  # keep the gate section and the start of the reasoning
+            tail = "\n\n" + "\n".join(lines)
+            text = base[: limit - len(tail) - 200] + "\n\n[comment shortened to fit the size limit]" + tail
+        return text
 
     # ------------------------------------------------------------- ledger
 
     def ledger_row(self, report, tournament: str, published: bool) -> dict:
-        from forecasting_tools.data_models.data_organizer import DataOrganizer
-
+        """Public ledger row. The forecast value and quote text are left out on purpose:
+        the ledger is committed to a public repository while questions are still open.
+        compare_gate.py reads forecasts back from the API after resolution."""
         q = report.question
         log = self._log(q)
-        rtype = DataOrganizer.get_report_type_for_question_type(type(q))
+        failed_gates = sorted(
+            {part.split(":")[0].strip() for s in log.samples for part in s.first.split(";") if s.first != "PASS"}
+        )
         return {
             "bot": self.bot_label,
             "gate_enforced": int(self.gate_enabled),
@@ -602,14 +673,14 @@ class GateBot(ForecastBot):
             "url": q.page_url,
             "title": (q.question_text or "")[:160],
             "close_time": q.close_time.isoformat() if q.close_time else "",
-            "final_prediction": rtype.make_readable_prediction(report.prediction),
+            "final_prediction": "hidden",
             "n_samples": len(log.samples),
             "n_pass_first_try": sum(s.passed_first for s in log.samples),
             "n_pass_after_retry": sum((not s.passed_first) and s.passed_retry for s in log.samples),
             "n_failed": sum(not s.passed for s in log.samples),
             "fallback_applied": int(log.fallback_applied),
-            "gate_findings": " | ".join(s.first for s in log.samples)[:1000],
-            "models": os.getenv("BOT_MODEL", "") or str(self.get_llm("default", "model_name")),
+            "gate_findings": ",".join(g for g in failed_gates if g),
+            "models": str(self.get_llm("default", "model_name")),
             "cost_usd": round(report.price_estimate or 0, 4),
             "published": int(published),
         }

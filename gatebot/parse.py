@@ -30,15 +30,17 @@ def parse_mc(text: str, options: list[str]) -> dict[str, float] | None:
     found: dict[str, float] = {}
     lines = text.splitlines()
     norm_opts = {normalize(o).strip(" .:*"): o for o in options}
-    line_re = re.compile(r"^\s*(?:[-*]\s*)?(?:option\s*)?(.+?)\s*[:=]\s*(\d{1,3}(?:\.\d+)?)\s*%?\s*$", re.I)
+    line_re = re.compile(r"^\s*(?:[-*]\s*)?(.+?)\s*[:=]\s*(\d{1,3}(?:\.\d+)?)\s*%?\s*$", re.I)
     for line in lines:
         m = line_re.match(line.strip().strip("*"))
         if not m:
             continue
         name = normalize(m.group(1)).strip(" .:*\"'")
-        name = re.sub(r"^option\s*", "", name)
-        if name in norm_opts:
-            found[norm_opts[name]] = float(m.group(2))
+        # option names may themselves start with "Option" (e.g. "Option A"): try as-is first
+        for cand in (name, re.sub(r"^option\s*", "", name)):
+            if cand in norm_opts:
+                found[norm_opts[cand]] = float(m.group(2))
+                break
     if len(found) != len(options):
         return None
     total = sum(found.values())
@@ -52,6 +54,13 @@ def parse_mc(text: str, options: list[str]) -> dict[str, float] | None:
 _PCT_LINE = re.compile(r"percentile\s*(\d{1,2})\s*[:=]\s*([^\n(]+)", re.I)
 
 
+def _last_block(text: str) -> str:
+    """Text from the last 'Percentile 10' line on, so drafts earlier in the
+    reasoning do not leak into the parsed answer."""
+    starts = [m.start() for m in re.finditer(r"percentile\s*10\s*[:=]", text, re.I)]
+    return text[starts[-1]:] if starts else text
+
+
 def _to_float(raw: str) -> float | None:
     s = raw.strip().strip("*\"' ").split()[0] if raw.strip() else ""
     s = s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").rstrip("%")
@@ -63,13 +72,13 @@ def _to_float(raw: str) -> float | None:
 
 def parse_numeric(text: str) -> list[tuple[float, float]] | None:
     """Return [(0.1, v10), (0.2, v20), ...] from the LAST percentile block."""
-    hits = _PCT_LINE.findall(text or "")
+    hits = _PCT_LINE.findall(_last_block(text or ""))
     if not hits:
         return None
     by_level: dict[int, float] = {}
-    for level, raw in hits:  # later lines overwrite earlier drafts
-        if re.search(r"\b(thousand|million|billion|trillion|k|m|bn)\b", raw, re.I):
-            return None  # unit words: let the LLM parser handle scaling
+    for level, raw in hits:
+        if re.search(r"\d\s*(?:thousand|million|billion|trillion|k|m|b|t|bn|bln|mln|mn)\b", raw, re.I):
+            return None  # unit words or suffixes: let the LLM parser handle scaling
         v = _to_float(raw)
         if v is None:
             return None
@@ -80,7 +89,7 @@ def parse_numeric(text: str) -> list[tuple[float, float]] | None:
 
 
 def parse_date_percentiles(text: str) -> list[tuple[float, float]] | None:
-    hits = _PCT_LINE.findall(text or "")
+    hits = _PCT_LINE.findall(_last_block(text or ""))
     if not hits:
         return None
     by_level: dict[int, float] = {}

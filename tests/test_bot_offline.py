@@ -92,7 +92,9 @@ def test_all_fail_uses_conservative_fallback():
     r = run(bot, [make_binary(2)], fake)[0]
     assert not isinstance(r, Exception), r
     assert bot.gate_logs[2].fallback_applied
-    assert abs(r.prediction - (0.5 + 0.6 * 0.4)) < 1e-9  # 0.9 shrunk
+    from gatebot.fallback import shrink_binary
+    assert abs(r.prediction - shrink_binary(0.9)) < 1e-9  # 0.9 pulled toward 50% in log-odds
+    assert 0.5 < r.prediction < 0.9
 
 
 def test_ungated_bot_is_shadow_only():
@@ -147,3 +149,36 @@ def test_mc_and_numeric_paths():
     r = run(bot, [num], FakeLLM([num_txt] * 3))[0]
     assert not isinstance(r, Exception), r
     assert bot.gate_logs[5].samples[0].passed_first, bot.gate_logs[5].samples[0].first
+
+
+def test_research_failure_fails_closed():
+    class Dead(FakeLLM):
+        async def invoke(self, prompt):
+            if "research assistant" in prompt:
+                raise RuntimeError("search down")
+            return GOOD
+
+    bot = new_bot(True)
+    r = run(bot, [make_binary(7)], Dead([]))[0]
+    assert isinstance(r, Exception) and "research" in str(r).lower()
+
+
+def test_clamped_values_counted_per_sample():
+    # two samples clamp to the same 0.99 object; only one passes the gate
+    hi_good = GOOD.replace("Probability: 35%", "Probability: 100%")
+    hi_bad = BAD.replace("Probability: 90%", "Probability: 100%")
+    bot = new_bot(True)
+    r = run(bot, [make_binary(8)], FakeLLM([hi_good, hi_bad, hi_bad, GOOD]))[0]
+    assert not isinstance(r, Exception), r
+    log = bot.gate_logs[8]
+    assert sum(s.passed for s in log.samples) == 2
+    assert "2 of 3" in log.aggregation
+
+
+def test_ungated_gets_format_retry_only():
+    unreadable = GOOD.replace("Probability: 35%", "my answer is thirty-five")
+    fake = FakeLLM([unreadable, GOOD, GOOD, GOOD])
+    bot = new_bot(False)
+    r = run(bot, [make_binary(9)], fake)[0]
+    assert not isinstance(r, Exception), r
+    assert len(fake.prompts) == 1 + 3 + 1  # research + 3 samples + 1 format retry

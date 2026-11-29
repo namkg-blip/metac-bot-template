@@ -8,7 +8,7 @@ on:
         default: "false"
 
 concurrency:
-  group: forecast-bots
+  group: test-bot
   cancel-in-progress: false
 
 jobs:
@@ -49,6 +49,7 @@ jobs:
           RESEARCH_MODE: ${{ vars.RESEARCH_MODE || 'auto' }}
           LLM_RPM: ${{ vars.LLM_RPM || '8' }}
           SAMPLES_PER_QUESTION: ${{ vars.SAMPLES_PER_QUESTION || '3' }}
+          DISABLE_NOGATE_BOT: ${{ vars.DISABLE_NOGATE_BOT }}
       - name: Keep test ledger
         if: always()
         uses: actions/upload-artifact@v4

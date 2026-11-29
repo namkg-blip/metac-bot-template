@@ -180,3 +180,4 @@ research/
 .tools/
 *.gate.json
 *.gate.md
+.agent-out/
