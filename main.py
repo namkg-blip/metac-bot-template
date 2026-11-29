@@ -279,6 +279,19 @@ def build_bots() -> list[GateBot]:
 _DIGITS = re.compile(r"\d")
 
 
+class _MaskLibraryWarnings(logging.Filter):
+    """Actions logs of this public repository are visible while questions are open.
+    Library warnings and errors can carry draft forecasts (exception text, prompt
+    excerpts), so their digits are masked and their length capped. INFO lines
+    (question ids, 'Posted prediction') are left as they are."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING and not record.name.startswith("__main__"):
+            msg = _DIGITS.sub("#", sanitize(record.getMessage()))[:400]
+            record.msg, record.args, record.exc_info, record.exc_text = msg, None, None, None
+        return True
+
+
 def error_row(bot: GateBot, tid: str, q, err: BaseException) -> dict:
     return {
         "bot": bot.bot_label,
@@ -332,13 +345,15 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
                 logger.info(f"[{bot.bot_label}] done {q.page_url} (published={publish_on})")
             except Exception as e:  # recorded, run continues with the next question
                 failed += 1
-                logger.error(f"[{bot.bot_label}] failed {q.page_url}: {type(e).__name__}: {sanitize(str(e))}")
+                logger.error(f"[{bot.bot_label}] failed {q.page_url}: {type(e).__name__}: {_DIGITS.sub('#', sanitize(str(e)))[:300]}")
                 append_rows([error_row(bot, tid, q, e)], ledger_path)
     return ok, failed
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    for h in logging.getLogger().handlers:
+        h.addFilter(_MaskLibraryWarnings())
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["tournament", "minibench", "test_questions"], default="test_questions")
     p.add_argument("--dry-run", action="store_true")

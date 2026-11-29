@@ -15,8 +15,13 @@ from .gate import normalize, normalize_quotes_only
 _PROB = re.compile(r"probability\s*[:=]\s*(\d{1,3}(?:\.\d+)?)\s*%", re.I)
 
 
+def _plain(text: str | None) -> str:
+    """Markdown bold or italics around labels ("**Probability:** 35%") must not break parsing."""
+    return (text or "").replace("*", "").replace("−", "-")
+
+
 def parse_binary(text: str) -> float | None:
-    hits = _PROB.findall(text or "")
+    hits = _PROB.findall(_plain(text))
     if not hits:
         return None
     v = float(hits[-1])
@@ -26,7 +31,7 @@ def parse_binary(text: str) -> float | None:
 
 
 def parse_mc(text: str, options: list[str]) -> dict[str, float] | None:
-    text = normalize_quotes_only(text or "")
+    text = normalize_quotes_only(_plain(text))
     found: dict[str, float] = {}
     lines = text.splitlines()
     norm_opts = {normalize(o).strip(" .:*"): o for o in options}
@@ -72,7 +77,7 @@ def _to_float(raw: str) -> float | None:
 
 def parse_numeric(text: str) -> list[tuple[float, float]] | None:
     """Return [(0.1, v10), (0.2, v20), ...] from the LAST percentile block."""
-    hits = _PCT_LINE.findall(_last_block(text or ""))
+    hits = _PCT_LINE.findall(_last_block(_plain(text)))
     if not hits:
         return None
     by_level: dict[int, float] = {}
@@ -89,7 +94,7 @@ def parse_numeric(text: str) -> list[tuple[float, float]] | None:
 
 
 def parse_date_percentiles(text: str) -> list[tuple[float, float]] | None:
-    hits = _PCT_LINE.findall(_last_block(text or ""))
+    hits = _PCT_LINE.findall(_last_block(_plain(text)))
     if not hits:
         return None
     by_level: dict[int, float] = {}

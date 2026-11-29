@@ -145,3 +145,21 @@ def test_selection_fails_closed_and_uses_ledger():
 def test_sanitize_removes_credentials():
     s = main.sanitize("error at https://x/y?key=AIzaSyA1234567890abcdefGHIJ and token: abcdefghijklmnop1234")
     assert "AIzaSy" not in s and "abcdefghijklmnop1234" not in s
+
+
+def test_library_warnings_are_masked():
+    import logging
+
+    rec = logging.LogRecord("forecasting_tools.x", logging.WARNING, "f", 1, "draft probability 0.87", None, None)
+    main._MaskLibraryWarnings().filter(rec)
+    assert "87" not in rec.getMessage()
+    info = logging.LogRecord("forecasting_tools.x", logging.INFO, "f", 1, "Posted prediction on question 43325", None, None)
+    main._MaskLibraryWarnings().filter(info)
+    assert "43325" in info.getMessage()
+
+
+def test_bold_answer_lines_parse():
+    from gatebot.parse import parse_binary
+
+    assert parse_binary("**Probability:** 35%") == 0.35
+    assert parse_binary("**Probability**: 35%") == 0.35

@@ -275,11 +275,16 @@ def _criteria_text(q: MetaculusQuestion) -> str:
     return f"{q.resolution_criteria or ''}\n{q.fine_print or ''}"
 
 
+def _group_label(q: MetaculusQuestion) -> str:
+    label = getattr(q, "group_question_option", None)
+    return f" (this sub-question: {label})" if label else ""
+
+
 def _question_block(q: MetaculusQuestion) -> str:
     return clean_indents(
         f"""
         Question:
-        {q.question_text}
+        {q.question_text}{_group_label(q)}
 
         Background:
         {q.background_info}
@@ -453,7 +458,7 @@ class GateBot(ForecastBot):
         )
         self._log(q).samples.append(rec)
         if self.gate_enabled:
-            status = "PASS" if g1.ok else ("PASS after retry" if retry_ok else "FAIL (excluded from the aggregate)")
+            status = "PASS" if g1.ok else ("PASS after retry" if retry_ok else "FAIL (left out of the aggregate unless every sample failed; see Aggregation)")
         else:
             status = f"shadow only, not acted on: {g1.summary()}"
         note = f"\n\nREVIEW GATE ({'enforced' if self.gate_enabled else 'shadow'}): {status}"
@@ -721,9 +726,13 @@ class GateBot(ForecastBot):
         ]
         text = base + "\n\n" + "\n".join(lines)
         limit = 30000  # long comments that add nothing are treated as spam
-        if len(text) > limit:  # keep the gate section and the start of the reasoning
+        if len(text) > limit:
+            # keep the summary at the start and the forecasters' reasoning at the end;
+            # the research section in the middle is what gets shortened
             tail = "\n\n" + "\n".join(lines)
-            text = base[: limit - len(tail) - 200] + "\n\n[comment shortened to fit the size limit]" + tail
+            head = base[:3000]
+            room = limit - len(head) - len(tail) - 200
+            text = head + "\n\n[research shortened to fit the size limit]\n\n" + base[-room:] + tail
         return text
 
     # ------------------------------------------------------------- ledger

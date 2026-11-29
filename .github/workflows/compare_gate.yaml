@@ -6,7 +6,7 @@ on:
     - cron: "30 3 * * 1" # weekly, Monday 03:30 UTC
 
 concurrency:
-  group: compare-gate
+  group: forecast-bots  # same group as the forecasting runs: both push data/
   cancel-in-progress: false
 
 permissions:
@@ -40,8 +40,10 @@ jobs:
             git config user.email "forecast-bot@users.noreply.github.com"
             git add data
             git commit -m "compare: gate vs no-gate $(date -u +%Y-%m-%d)"
+            pushed=0
             for i in 1 2 3; do
-              git pull --rebase --autostash && git push && break
+              if git pull --rebase --autostash && git push; then pushed=1; break; fi
               sleep 10
             done
+            if [ "$pushed" != 1 ]; then echo "ledger push failed 3 times"; exit 1; fi
           fi
