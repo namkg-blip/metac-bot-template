@@ -92,8 +92,9 @@ class GateResult:
                 )
             elif f.gate == "G-NOLOSS":
                 lines.append(
-                    "- The CRITERIA CHECK does not address these parts of the resolution "
-                    f"criteria: {f.items[:8]}. Address each one explicitly."
+                    f"- The CRITERIA CHECK misses {len(f.items)} date(s) or threshold(s) stated in the "
+                    "resolution criteria or fine print. Re-read them and reason about each one; "
+                    "do not just repeat numbers."
                 )
             elif f.gate == "G-BASE":
                 lines.append(

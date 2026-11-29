@@ -17,8 +17,14 @@ Safety rules implemented here (inspection r1, 2026-11-29)
   - one forecast per question: skip if the API says already forecast, if the API
     response does not tell (fail closed), or if the ledger already records a
     published forecast for that bot and question
-  - comment first, forecast second, so a forecast never exists without its comment
+  - forecast first, then the private comment with the forecast attached (the
+    library's own order); POSTs are sent once, without the library's automatic
+    retries, so a timed-out request cannot create a duplicate (inspection r2)
   - close time re-checked right before publishing; questions processed earliest-closing first
+  - each question has its own time limit (QUESTION_TIMEOUT_MINUTES, never past close - 3 min)
+  - both tokens must belong to the exact bot account names (PRIMARY_BOT_NAME, SECONDARY_BOT_NAME)
+  - --list-only prints what would be forecast (no model calls, nothing posted) to check the
+    tournament selection path before switching the schedule on
   - unsupported question types filtered before any research is spent
   - a question that failed 3 times is not retried (protects free quotas)
   - the run stops starting new questions after RUN_BUDGET_MINUTES
@@ -67,6 +73,10 @@ MIN_MINUTES_BEFORE_CLOSE = int(os.getenv("MIN_MINUTES_BEFORE_CLOSE") or "8")
 PUBLISH_MIN_SECONDS_LEFT = 90
 RUN_BUDGET_MINUTES = int(os.getenv("RUN_BUDGET_MINUTES") or "45")
 MAX_ATTEMPTS = 3
+QUESTION_TIMEOUT_MINUTES = float(os.getenv("QUESTION_TIMEOUT_MINUTES") or "15")
+PRIMARY_BOT_NAME = os.getenv("PRIMARY_BOT_NAME") or "WaypointRefiner-gatebot"
+SECONDARY_BOT_NAME = os.getenv("SECONDARY_BOT_NAME") or "WaypointRefiner-gatebot-v2"
+SELECTION_PROBLEMS: list[str] = []  # fail-closed skips on prize tournaments make the run exit non-zero
 SUPPORTED = (BinaryQuestion, MultipleChoiceQuestion, NumericQuestion, DateQuestion)
 TEST_LEDGER = Path("data/test_runs.csv")
 
@@ -106,21 +116,18 @@ def me(token: str) -> dict:
 
 
 def verify_identities(bots: list[GateBot]) -> None:
-    """Stop unless the gated token is a bot account without the -v2 suffix and the
-    ungated token is a different bot account."""
-    names = {}
+    """Stop unless each token belongs to a bot account with the exact expected name:
+    gated = PRIMARY_BOT_NAME (first bot, prize eligible), ungated = SECONDARY_BOT_NAME."""
+    expected = {"gated": PRIMARY_BOT_NAME, "ungated": SECONDARY_BOT_NAME}
     for bot in bots:
         info = me(bot.metaculus_client.token)
         name = str(info.get("username", ""))
-        names[bot.bot_label] = name
         logger.info(f"[{bot.bot_label}] token belongs to account '{name}' (is_bot={info.get('is_bot')})")
-        if info.get("is_bot") is False:
-            raise SystemExit(f"{bot.bot_label} token belongs to a human account '{name}'. Use a bot account key.")
-    gated = names.get("gated", "")
-    if gated.lower().endswith("-v2"):
-        raise SystemExit(f"METACULUS_TOKEN belongs to '{gated}' (secondary). Swap the two bot tokens.")
-    if "ungated" in names and names["ungated"] == gated:
-        raise SystemExit("Both tokens belong to the same bot account. Use the -v2 bot's key for the second token.")
+        if info.get("is_bot") is not True:
+            raise SystemExit(f"{bot.bot_label} token: account '{name}' is not confirmed as a bot account.")
+        want = expected[bot.bot_label]
+        if name.lower() != want.lower():
+            raise SystemExit(f"{bot.bot_label} token belongs to '{name}', expected '{want}'. Check which key is in which secret.")
 
 
 # ------------------------------------------------------------------ ledger
@@ -168,7 +175,8 @@ def pick_questions(client: MetaculusClient, tid: str, bot_label: str, reforecast
             continue
         if not reforecast:
             if not _forecast_history_readable(q):
-                logger.warning(f"[{bot_label}] skip {q.page_url}: forecast history unreadable (fail closed)")
+                logger.error(f"[{bot_label}] skip {q.page_url}: forecast history unreadable (fail closed)")
+                SELECTION_PROBLEMS.append(f"{bot_label} {q.page_url}: forecast history unreadable")
                 continue
             if q.already_forecasted or key in published:
                 continue
@@ -197,14 +205,44 @@ class _NoCommentClient:
         return getattr(self._inner, name)
 
 
+_POST_METHODS = ("post_question_comment", "_post_question_prediction")
+
+
+def disable_post_retries(client) -> None:
+    """Send each POST once. The library retries POSTs on timeouts, and a request that
+    timed out may already have been stored, so a retry could post a second forecast
+    or a duplicate comment. A failed POST is recorded and the next run decides again
+    from the API's own forecast history."""
+    for name in _POST_METHODS:
+        fn = getattr(type(client), name, None)
+        raw = getattr(fn, "__wrapped__", None)
+        if raw is not None:
+            setattr(client, name, raw.__get__(client, type(client)))
+
+
+class CommentFailed(RuntimeError):
+    """The forecast was posted but its comment was not."""
+
+
 async def publish(report: ForecastReport, client: MetaculusClient) -> None:
     q = report.question
     if q.close_time and (q.close_time - datetime.now(timezone.utc)).total_seconds() < PUBLISH_MIN_SECONDS_LEFT:
         raise RuntimeError(f"question closes before publish could finish; skipped {q.page_url}")
-    # 1) comment first: if this fails nothing was published and the next run retries
-    client.post_question_comment(q.id_of_post, report.explanation)
-    # 2) forecast via the report type's own logic, with comment posting disabled
+    # 1) forecast via the report type's own logic, with comment posting disabled.
+    #    If this fails nothing is published and the next run decides again.
     await report.publish_report_to_metaculus(metaculus_client=_NoCommentClient(client))
+    # 2) private comment right after, with the forecast attached (library default).
+    #    One more try only when the first attempt certainly did not reach the server.
+    try:
+        client.post_question_comment(q.id_of_post, report.explanation)
+    except requests.exceptions.ConnectionError:  # includes ConnectTimeout; a ReadTimeout is not retried
+        await asyncio.sleep(10)
+        try:
+            client.post_question_comment(q.id_of_post, report.explanation)
+        except Exception as e2:
+            raise CommentFailed(f"forecast posted, comment failed twice: {type(e2).__name__}") from e2
+    except Exception as e:
+        raise CommentFailed(f"forecast posted, comment failed: {type(e).__name__}") from e
 
 
 # ------------------------------------------------------------------ run
@@ -214,7 +252,7 @@ def build_bots() -> list[GateBot]:
         research_reports_per_question=1,
         predictions_per_research_report=int(os.getenv("SAMPLES_PER_QUESTION") or "3"),
         use_research_summary_to_forecast=False,
-        publish_reports_to_metaculus=False,  # main.publish does it: comment first, then forecast
+        publish_reports_to_metaculus=False,  # main.publish does it: forecast, then comment
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=False,  # selection is done in pick_questions
         extra_metadata_in_explanation=True,
@@ -233,7 +271,12 @@ def build_bots() -> list[GateBot]:
         bots.append(
             GateBot(gate_enabled=False, bot_label="ungated", metaculus_client=MetaculusClient(token=tok2), **common)
         )
+    for b in bots:
+        disable_post_retries(b.metaculus_client)
     return bots
+
+
+_DIGITS = re.compile(r"\d")
 
 
 def error_row(bot: GateBot, tid: str, q, err: BaseException) -> dict:
@@ -247,7 +290,8 @@ def error_row(bot: GateBot, tid: str, q, err: BaseException) -> dict:
         "url": q.page_url,
         "title": (q.question_text or "")[:160],
         "close_time": q.close_time.isoformat() if q.close_time else "",
-        "final_prediction": f"ERROR: {type(err).__name__}: {sanitize(str(err))}",
+        # digits masked: gate summaries can quote draft values while the question is open
+        "final_prediction": f"ERROR: {type(err).__name__}: {_DIGITS.sub('#', sanitize(str(err)))[:300]}",
         "published": 0,
     }
 
@@ -264,13 +308,24 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
             break
         for bot in bots:
             try:
-                reports = await bot.forecast_questions([q], return_exceptions=True)
+                limit = QUESTION_TIMEOUT_MINUTES * 60
+                if q.close_time:
+                    limit = min(limit, (q.close_time - datetime.now(timezone.utc)).total_seconds() - 180)
+                if limit <= 0:
+                    raise RuntimeError("too close to the close time to start this question")
+                reports = await asyncio.wait_for(bot.forecast_questions([q], return_exceptions=True), timeout=limit)
                 r = reports[0]
                 if isinstance(r, BaseException):
                     raise r
                 row = bot.ledger_row(r, tid, False)  # built before publishing so a bookkeeping bug cannot hide a publish
                 if publish_on:
-                    await publish(r, bot.metaculus_client)
+                    try:
+                        await publish(r, bot.metaculus_client)
+                    except CommentFailed:
+                        row["published"] = 1  # the forecast exists; never forecast this question again
+                        row["final_prediction"] = "hidden; COMMENT MISSING"
+                        append_rows([row], ledger_path)
+                        raise
                     row["published"] = 1
                 append_rows([row], ledger_path)
                 ok += 1
@@ -287,6 +342,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["tournament", "minibench", "test_questions"], default="test_questions")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--list-only", action="store_true", help="list the questions that would be forecast; no model calls, nothing posted")
     args = p.parse_args()
     if args.dry_run and args.mode != "test_questions":
         raise SystemExit("--dry-run is only allowed with --mode test_questions (no previews on open tournament questions)")
@@ -309,10 +365,17 @@ def main() -> None:
     jobs = sorted(by_question.values(), key=lambda e: e[0])
     for b in bots:
         logger.info(f"[{b.bot_label}] {sum(b in e[3] for e in jobs)} question(s) to forecast")
+    if args.list_only:
+        for close, tid, q, bs in jobs:
+            print(f"{tid} | {q.page_url} | closes {close.isoformat()} | {type(q).__name__} | {','.join(b.bot_label for b in bs)}")
+        print(f"\nSelection problems: {len(SELECTION_PROBLEMS)}")
+        sys.exit(1 if SELECTION_PROBLEMS else 0)
 
     ok, failed = asyncio.run(run_all(jobs, publish_on, ledger_path))
     print(f"\nRun summary: {ok} forecast(s) {'published' if publish_on else 'produced'}, {failed} failed.")
-    if failed:
+    for p_ in SELECTION_PROBLEMS:
+        logger.error(f"selection problem: {p_}")
+    if failed or SELECTION_PROBLEMS:
         sys.exit(1)
 
 

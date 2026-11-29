@@ -40,10 +40,72 @@ def _report(q):
     return BinaryReport(question=q, prediction=0.3, explanation="# SUMMARY\nreasoning")
 
 
-def test_comment_is_posted_before_forecast():
+def test_forecast_then_comment():
     c = FakeClient()
     asyncio.run(main.publish(_report(_q()), c))
-    assert [x[0] for x in c.calls] == ["comment", "forecast"]
+    assert [x[0] for x in c.calls] == ["forecast", "comment"]
+
+
+def test_no_comment_when_forecast_fails():
+    class Boom(FakeClient):
+        def post_binary_question_prediction(self, qid, p):
+            raise RuntimeError("down")
+
+    c = Boom()
+    try:
+        asyncio.run(main.publish(_report(_q()), c))
+        raise AssertionError("should have raised")
+    except RuntimeError:
+        pass
+    assert c.calls == []
+
+
+def test_comment_read_timeout_is_not_retried():
+    import requests
+
+    class Slow(FakeClient):
+        def post_question_comment(self, post_id, text, *a, **k):
+            self.calls.append(("comment", post_id))
+            raise requests.exceptions.ReadTimeout("slow")
+
+    c = Slow()
+    try:
+        asyncio.run(main.publish(_report(_q()), c))
+        raise AssertionError("should have raised")
+    except main.CommentFailed:
+        pass
+    assert [x[0] for x in c.calls] == ["forecast", "comment"]
+
+
+def test_post_retries_are_disabled():
+    from forecasting_tools import MetaculusClient
+
+    c = MetaculusClient(token="x")
+    main.disable_post_retries(c)
+    for name in main._POST_METHODS:
+        assert getattr(c, name).__func__ is getattr(MetaculusClient, name).__wrapped__
+
+
+def test_identity_requires_exact_names(monkeypatch):
+    class B:
+        def __init__(self, label, tok):
+            self.bot_label = label
+            self.metaculus_client = type("C", (), {"token": tok})()
+
+    accounts = {
+        "a": {"username": "WaypointRefiner-gatebot", "is_bot": True},
+        "b": {"username": "WaypointRefiner-gatebot-v2", "is_bot": True},
+        "c": {"username": "someone-else", "is_bot": True},
+        "d": {"username": "WaypointRefiner-gatebot"},
+    }
+    monkeypatch.setattr(main, "me", lambda tok: accounts[tok])
+    main.verify_identities([B("gated", "a"), B("ungated", "b")])
+    for bots in ([B("gated", "b"), B("ungated", "a")], [B("gated", "c")], [B("gated", "d")]):
+        try:
+            main.verify_identities(bots)
+            raise AssertionError("should have stopped")
+        except SystemExit:
+            pass
 
 
 def test_no_publish_when_question_about_to_close():
@@ -76,6 +138,8 @@ def test_selection_fails_closed_and_uses_ledger():
     ledger = ({("gated", "3")}, {("gated", "4"): 3})
     got = main.pick_questions(ListClient([unreadable, done, in_ledger, failed3, fresh, closing]), "minibench", "gated", False, ledger)
     assert [q.id_of_question for q in got] == [5]
+    assert any("unreadable" in p for p in main.SELECTION_PROBLEMS)  # makes the run exit non-zero
+    main.SELECTION_PROBLEMS.clear()
 
 
 def test_sanitize_removes_credentials():

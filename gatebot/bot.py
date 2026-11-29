@@ -457,7 +457,12 @@ class GateBot(ForecastBot):
         else:
             status = f"shadow only, not acted on: {g1.summary()}"
         note = f"\n\nREVIEW GATE ({'enforced' if self.gate_enabled else 'shadow'}): {status}"
-        if not g1.ok and self.gate_enabled:
+        if not g1.ok and self.gate_enabled and final_text is not text:
+            # the rejected first draft stays visible: its gate result and its final answer lines
+            tail = [ln for ln in text.strip().splitlines() if ln.strip()][-6:]
+            note += f"\nfirst draft (rejected, not used): {g1.summary()}\nfirst draft ending:\n" + "\n".join(tail)
+            note += f"\n{retry_note}"
+        elif not g1.ok and self.gate_enabled:
             note += f"\nfirst draft: {g1.summary()}\n{retry_note}"
         return final_value, final_text + note
 
@@ -715,7 +720,7 @@ class GateBot(ForecastBot):
             f"Aggregation: {log.aggregation}",
         ]
         text = base + "\n\n" + "\n".join(lines)
-        limit = 140000
+        limit = 30000  # long comments that add nothing are treated as spam
         if len(text) > limit:  # keep the gate section and the start of the reasoning
             tail = "\n\n" + "\n".join(lines)
             text = base[: limit - len(tail) - 200] + "\n\n[comment shortened to fit the size limit]" + tail

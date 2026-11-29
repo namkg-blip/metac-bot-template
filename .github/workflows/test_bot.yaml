@@ -6,9 +6,12 @@ on:
       dry_run:
         description: "true = do not publish (only print forecasts)"
         default: "false"
+      list_minibench:
+        description: "true = only list the MiniBench questions that would be forecast (no model calls, nothing posted)"
+        default: "false"
 
 concurrency:
-  group: test-bot
+  group: forecast-bots  # same group as the scheduled run: never two runs on the same free quota at once
   cancel-in-progress: false
 
 jobs:
@@ -30,12 +33,16 @@ jobs:
         run: uv run python -m pytest -q -p no:asyncio tests
       - name: Run bots on bot-testing-area
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$LIST_MINIBENCH" = "true" ]; then
+            uv run python main.py --mode minibench --list-only
+          elif [ "$DRY_RUN" = "true" ]; then
             uv run python main.py --mode test_questions --dry-run
           else
             uv run python main.py --mode test_questions
           fi
         env:
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          LIST_MINIBENCH: ${{ github.event.inputs.list_minibench }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE || secrets.METACULUS_TOKEN2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_TOKEN }}
