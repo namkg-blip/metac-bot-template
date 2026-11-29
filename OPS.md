@@ -2,20 +2,20 @@
 
 작성 2026-11-29. 규칙 요약은 `RULES.md`, 본인 할 일은 `USER-STEPS.md`.
 
-## 0. 현재 상태 (2026-11-29 16시 40분 KST 기준, 다른 세션은 여기만 보고 점검)
+## 0. 현재 상태 (2026-11-29 21시 KST 기준, 다른 세션은 여기만 보고 점검)
 
 | 항목 | 상태 |
 |---|---|
 | 포크 | https://github.com/namkg-blip/metac-bot-template (공개, 기본 브랜치 main = 로컬 `gatebot`) |
 | 봇 | `WaypointRefiner-gatebot`(주, 상금 대상, 게이트 적용), `WaypointRefiner-gatebot-v2`(보조, 그림자) |
-| Secrets | `METACULUS_TOKEN`, `METACULUS_TOKEN2`, `GEMINI_TOKEN` 입력됨. AskNews·OpenRouter 없음 |
-| AskNews | 2026-11-29 사용자가 Metaculus 와 같은 이메일로 가입(환영 메일: 지갑에 15달러 API 크레딧). 같은 날 봇 제작자 무료 사용 신청 메일 발송(보낸편지함 확인), 승인 답장 대기. API 키 생성과 `ASKNEWS_API_KEY` Secret 입력은 사용자 몫 |
+| Secrets | `METACULUS_TOKEN`, `METACULUS_TOKEN2`, `GEMINI_TOKEN`, `ASKNEWS_API_KEY` 입력됨(목록 화면으로 확인). OpenRouter 없음 |
+| AskNews | 2026-11-29 사용자가 Metaculus 와 같은 이메일로 가입(환영 메일: 지갑에 15달러 API 크레딧). 같은 날 봇 제작자 무료 사용 신청 메일 발송(보낸편지함 확인), 승인 답장 대기. 같은 날 사용자가 API 키를 만들어 `ASKNEWS_API_KEY` Secret 에 입력함 |
 | 참가 양식 | 첫 부분 제출 완료(크레딧 No) |
 | 예약 실행 | **꺼짐** (`BOTS_ENABLED=false`). MiniBench·시즌 대회에 아직 한 건도 안 올림 |
-| 시험 구역 | 5회 실행. 4회차에서 실제 예측+비공개 댓글 게시 확인(문항 43323, 봇 계정으로 확인). 5회차는 조사 실패로 0건(정상적으로 게시 안 함) |
-| 막힌 점 | 무료 경로의 조사가 불안정: Gemini 무료 등급은 Google 검색 연결을 막음(진단 워크플로 결과), Google News RSS 는 Actions 서버에서 503. **AskNews 키(무료, 본인 신청)가 있어야 안정적으로 돈다** |
+| 시험 구역 | 6회 실행. 4회차에서 실제 예측+비공개 댓글 게시 확인(문항 43323, 봇 계정으로 확인). 5회차는 조사 실패로 0건(정상적으로 게시 안 함). 6회차(AskNews 키 입력 후, 실행 46258755778)는 10문항 x 봇 2개 = 20건 모두 `published=True`, 오류 줄 없음(로그로 확인). 조사 출처별 비율은 원장 산출물로 아직 확인 안 함 |
+| 막힌 점 | 없음. 남은 관문은 인스펙션 2회전. AskNews 는 환영 크레딧으로 돌고 있으며 무료 사용 승인 답장은 대기 중(크레딧 소진 전에 확인) |
 | 인스펙션 | 1회전 완료·시정 30건(`inspection/DECISIONS.md`). 2회전 묶음 작성됨(`inspection/r2/`), 평가자 미실행. MiniBench 켜기 전 2회전 필수 |
-| 다음 할 일 | 1) 사용자: AskNews API 키 만들어 `ASKNEWS_API_KEY` Secret 입력(신청 메일은 발송 완료) 2) 키 들어오면 시험 구역 재시험 3) 인스펙션 2회전 4) `BOTS_ENABLED=true` 로 MiniBench 가동 |
+| 다음 할 일 | 1) 인스펙션 2회전 2) `BOTS_ENABLED=true` 로 MiniBench 가동 3) AskNews 승인 답장 확인 |
 
 ## 1. 구조
 
