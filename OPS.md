@@ -115,7 +115,8 @@ data/compare_summary.md 비교 요약
 | Secret 이름 | 게이트 봇 `METACULUS_TOKEN`, 비교 봇 `METACULUS_TOKEN_NOGATE` 또는 `METACULUS_TOKEN2`, LLM `GEMINI_API_KEY` 또는 `GEMINI_TOKEN`(2026-11-29 사용자가 넣은 이름이 뒤쪽). 두 이름이 다 있으면 앞쪽이 우선 |
 | 크레딧 키 반영 | Secret `OPENROUTER_API_KEY` 추가(자동으로 우선 사용). 잔액은 OpenRouter API `limit_remaining` |
 | 시험 | Actions > "Test Bot" > Run workflow (봇 시험 구역, 채점 없음, 재예측 허용) |
-| 로컬 시험 | `.tools/Scripts/uv run python -m pytest -q -p no:asyncio tests` (오프라인 39건) |
+| 로컬 시험 | `.tools/Scripts/uv run python -m pytest -q -p no:asyncio tests` (오프라인 45건) |
+| 사후 검토(봇 인스펙션) | "Review recent forecasts" 워크플로가 매주 월요일 06:00 UTC 에 판정 끝난 예측을 주 봇 토큰으로 읽어 점수표·최악 문항을 정리(LLM 안 씀, 게시 없음, 결과는 실행 페이지 요약과 `review` 산출물 90일). 2026-11-30 사용자 결정으로 켬(`REVIEW_BOT_ENABLED=true`). 깊은 분석은 저장소의 `review-bot` 스킬로 세션에서 한다. 여기서 나온 수정은 앞으로의 문항에만 적용하고, 반영 전 인스펙션 절차(contests/INSPECTION.md)를 거친다. 열린 문항의 결과를 보고 고치지 않는다 |
 | 로컬 실행 | 기본값은 시험 구역. **대회 모드(`--mode minibench/tournament`)를 로컬에서 돌리지 않는다**(Actions 동시성 밖이라 중복 게시 위험). 대회 모드에서 `--dry-run` 은 거부된다(미리보기 금지 규칙) |
 
 - GitHub 는 저장소에 60일간 활동이 없으면 예약 실행을 끈다. 원장 커밋이 활동으로 잡히지만, MiniBench 문항이 없는 기간이 길면 Actions 탭에서 다시 켠다.
