@@ -9,12 +9,13 @@
 | 포크 | https://github.com/namkg-blip/metac-bot-template (공개, 기본 브랜치 main = 로컬 `gatebot`) |
 | 봇 | `WaypointRefiner-gatebot`(주, 상금 대상, 게이트 적용), `WaypointRefiner-gatebot-v2`(보조, 그림자) |
 | Secrets | `METACULUS_TOKEN`, `METACULUS_TOKEN2`, `GEMINI_TOKEN` 입력됨. AskNews·OpenRouter 없음 |
+| AskNews | 2026-11-29 사용자가 Metaculus 와 같은 이메일로 가입(환영 메일: 지갑에 15달러 API 크레딧). 같은 날 봇 제작자 무료 사용 신청 메일 발송(보낸편지함 확인), 승인 답장 대기. API 키 생성과 `ASKNEWS_API_KEY` Secret 입력은 사용자 몫 |
 | 참가 양식 | 첫 부분 제출 완료(크레딧 No) |
 | 예약 실행 | **꺼짐** (`BOTS_ENABLED=false`). MiniBench·시즌 대회에 아직 한 건도 안 올림 |
 | 시험 구역 | 5회 실행. 4회차에서 실제 예측+비공개 댓글 게시 확인(문항 43323, 봇 계정으로 확인). 5회차는 조사 실패로 0건(정상적으로 게시 안 함) |
 | 막힌 점 | 무료 경로의 조사가 불안정: Gemini 무료 등급은 Google 검색 연결을 막음(진단 워크플로 결과), Google News RSS 는 Actions 서버에서 503. **AskNews 키(무료, 본인 신청)가 있어야 안정적으로 돈다** |
 | 인스펙션 | 1회전 완료·시정 30건(`inspection/DECISIONS.md`). 2회전 묶음 작성됨(`inspection/r2/`), 평가자 미실행. MiniBench 켜기 전 2회전 필수 |
-| 다음 할 일 | 1) 사용자: AskNews 신청(USER-STEPS 6번) 2) 키 들어오면 시험 구역 재시험 3) 인스펙션 2회전 4) `BOTS_ENABLED=true` 로 MiniBench 가동 |
+| 다음 할 일 | 1) 사용자: AskNews API 키 만들어 `ASKNEWS_API_KEY` Secret 입력(신청 메일은 발송 완료) 2) 키 들어오면 시험 구역 재시험 3) 인스펙션 2회전 4) `BOTS_ENABLED=true` 로 MiniBench 가동 |
 
 ## 1. 구조
 

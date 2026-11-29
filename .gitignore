@@ -181,3 +181,4 @@ research/
 *.gate.json
 *.gate.md
 .agent-out/
+outbox/
