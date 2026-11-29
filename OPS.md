@@ -11,7 +11,7 @@
 | Secrets | `METACULUS_TOKEN`, `METACULUS_TOKEN2`, `GEMINI_TOKEN`, `ASKNEWS_API_KEY` 입력됨(목록 화면으로 확인). OpenRouter 없음 |
 | AskNews | 2026-11-29 사용자가 Metaculus 와 같은 이메일로 가입(환영 메일: 지갑에 15달러 API 크레딧). 같은 날 봇 제작자 무료 사용 신청 메일 발송(보낸편지함 확인), 승인 답장 대기. 같은 날 사용자가 API 키를 만들어 `ASKNEWS_API_KEY` Secret 에 입력함 |
 | 참가 양식 | 첫 부분 제출 완료(크레딧 No) |
-| 예약 실행 | **켜짐** (2026-11-29 22시 KST `BOTS_ENABLED=true`, 사용자가 GitHub 본인 확인). 매시 11분·41분(UTC) MiniBench 만. 가을 시즌 대회는 꺼짐(`ENABLE_SEASONAL` 미설정). 가동 시점 MiniBench 열린 문항 0개 |
+| 예약 실행 | **켜짐** (2026-11-29 22시 KST `BOTS_ENABLED=true`, 사용자가 GitHub 본인 확인). 매시 11분·41분(UTC) MiniBench 만. 가을 시즌 대회는 꺼짐(`ENABLE_SEASONAL` 미설정). 가동 시점 MiniBench 열린 문항 0개. 가동 후 첫 예약 실행(12회차, 13:42 UTC 시작, 33초)은 모든 단계 성공 |
 | 시험 구역 | 6회 실행. 4회차에서 실제 예측+비공개 댓글 게시 확인(문항 43323, 봇 계정으로 확인). 5회차는 조사 실패로 0건(정상적으로 게시 안 함). 6회차(AskNews 키 입력 후, 실행 46258755778)는 10문항 x 봇 2개 = 20건 모두 `published=True`, 오류 줄 없음(로그로 확인). 조사 출처별 비율은 원장 산출물로 아직 확인 안 함 |
 | 막힌 점 | 없음. 남은 관문은 인스펙션 2회전. AskNews 는 환영 크레딧으로 돌고 있으며 무료 사용 승인 답장은 대기 중(크레딧 소진 전에 확인) |
 | 인스펙션 | 2회전으로 종료(회전 상한 2회). 1회전 시정 30건, 2회전 심사위원 74점·상 0건, 중 지적 수용분 시정(`inspection/DECISIONS.md`). 시정 뒤 무변경 확인(시험 구역 실행, MiniBench 목록 확인) 후 가동 |
