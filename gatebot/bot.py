@@ -1,0 +1,619 @@
+"""GateBot: template-style forecasting bot with a deterministic review gate.
+
+Flow per question (same for both bots; only the gate's power differs)
+  1. research once (AskNews and/or a search-grounded LLM), shared by both bots
+  2. N forecast samples, each with a required structure:
+       EVIDENCE (verbatim quotes) / BASE RATE / CRITERIA CHECK / reasoning / answer
+  3. each sample is parsed by regex (LLM parser only as fallback) and gated
+  4. gated bot   : failed sample -> one retry with the gate's feedback;
+                   aggregate only passing samples (median);
+                   if none pass -> median of all, pulled to a conservative value
+     ungated bot : gate runs in shadow mode (recorded, never acts)
+  5. the comment includes the gate ledger, so the published reasoning matches
+     what actually decided the forecast
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import statistics
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from forecasting_tools import (
+    AskNewsSearcher,
+    BinaryQuestion,
+    DateQuestion,
+    ForecastBot,
+    GeneralLlm,
+    MetaculusQuestion,
+    MultipleChoiceQuestion,
+    NumericDistribution,
+    NumericQuestion,
+    Percentile,
+    PredictedOption,
+    PredictedOptionList,
+    ReasonedPrediction,
+    clean_indents,
+    structure_output,
+)
+
+from . import fallback
+from .gate import (
+    GateResult,
+    g_range_binary,
+    g_range_mc,
+    g_range_numeric,
+    run_gate,
+)
+from .parse import parse_binary, parse_date_percentiles, parse_mc, parse_numeric
+
+logger = logging.getLogger(__name__)
+
+
+# ------------------------------------------------------------ rate limiting
+
+
+class _MinuteLimiter:
+    """At most `rpm` LLM calls per rolling minute, shared by every bot."""
+
+    def __init__(self, rpm: int):
+        self.rpm = max(1, rpm)
+        self._stamps: list[float] = []
+        self._lock = asyncio.Lock()
+
+    async def wait(self) -> None:
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                self._stamps = [t for t in self._stamps if now - t < 60]
+                if len(self._stamps) < self.rpm:
+                    self._stamps.append(now)
+                    return
+                sleep_for = 60 - (now - self._stamps[0]) + 0.5
+            await asyncio.sleep(sleep_for)
+
+
+_LIMITER: _MinuteLimiter | None = None
+
+
+def limiter() -> _MinuteLimiter:
+    global _LIMITER
+    if _LIMITER is None:
+        _LIMITER = _MinuteLimiter(int(os.getenv("LLM_RPM", "8")))
+    return _LIMITER
+
+
+async def call_llm(llm: GeneralLlm, prompt: str) -> str:
+    await limiter().wait()
+    return await llm.invoke(prompt)
+
+
+# ------------------------------------------------------------- model config
+
+
+def llm_config() -> dict[str, GeneralLlm | str | None]:
+    """Pick models from env. Free path: GEMINI_API_KEY (Google AI Studio free tier).
+
+    BOT_MODEL / BOT_RESEARCH_MODEL / BOT_PARSER_MODEL override the defaults.
+    """
+    if os.getenv("OPENROUTER_API_KEY"):
+        default_model = "openrouter/openai/gpt-5.2"
+        research_model = "openrouter/openai/gpt-5.2:online"
+        parser_model = "openrouter/openai/gpt-5.2"
+    elif os.getenv("GEMINI_API_KEY"):
+        default_model = "gemini/gemini-flash-latest"
+        research_model = "gemini/gemini-flash-latest"
+        parser_model = "gemini/gemini-flash-lite-latest"
+    else:
+        default_model = research_model = parser_model = "gemini/gemini-flash-latest"
+
+    default_model = os.getenv("BOT_MODEL", default_model)
+    research_model = os.getenv("BOT_RESEARCH_MODEL", research_model)
+    parser_model = os.getenv("BOT_PARSER_MODEL", parser_model)
+
+    research_kwargs: dict = {}
+    if research_model.startswith("gemini/"):
+        # Google Search grounding through litellm.
+        research_kwargs["tools"] = [{"googleSearch": {}}]
+
+    return {
+        "default": GeneralLlm(model=default_model, temperature=0.3, timeout=180, allowed_tries=3),
+        "summarizer": GeneralLlm(model=parser_model, temperature=0.0, timeout=120, allowed_tries=3),
+        "researcher": GeneralLlm(
+            model=research_model, temperature=0.1, timeout=240, allowed_tries=3, **research_kwargs
+        ),
+        "parser": GeneralLlm(model=parser_model, temperature=0.0, timeout=120, allowed_tries=3),
+    }
+
+
+def research_sources() -> list[str]:
+    mode = os.getenv("RESEARCH_MODE", "auto").lower()
+    has_asknews = bool(
+        os.getenv("ASKNEWS_API_KEY") or (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"))
+    )
+    if mode == "auto":
+        return ["asknews", "llm"] if has_asknews else ["llm"]
+    return [s.strip() for s in mode.split(",") if s.strip()]
+
+
+async def asknews_latest(query: str, n_articles: int = 8) -> str:
+    """One AskNews 'latest news' search = 1 call of the free quota (archive = 5).
+
+    The free plan is 1k calls/month and 4k per season, so the bot spends one call
+    per question and leaves archive/background facts to the web-search LLM.
+    """
+    from asknews_sdk import AsyncAskNewsSDK
+
+    s = AskNewsSearcher()  # reads ASKNEWS_* env and validates credentials
+    async with AsyncAskNewsSDK(
+        client_id=s.client_id, client_secret=s.client_secret, api_key=s.api_key, scopes={"news"}
+    ) as ask:
+        resp = await ask.news.search_news(
+            query=query, n_articles=n_articles, return_type="both", strategy="latest news"
+        )
+    arts = resp.as_dicts
+    if not arts:
+        return "No articles were found."
+    return s._format_articles(arts)
+
+
+# ------------------------------------------------------------------ prompts
+
+STRUCTURE = clean_indents(
+    """
+    Write your answer in exactly this structure.
+
+    EVIDENCE:
+    - "<a sentence copied word-for-word from the research or question text>" [source]
+    (2 to 6 quotes. Copy exactly; do not paraphrase inside the quotation marks. If the research is empty, write NONE.)
+
+    BASE RATE: <reference class> -> <number, e.g. '3 of 20 similar cases (15%)'>
+
+    CRITERIA CHECK:
+    - <each condition, date and threshold in the resolution criteria, restated with its exact date/number> -> <current status>
+
+    REASONING:
+    (a) time left until the outcome is known
+    (b) status quo outcome if nothing changed
+    (c) scenario for the less likely outcome
+    (d) how the evidence moves you away from the base rate
+    """
+)
+
+
+def _criteria_text(q: MetaculusQuestion) -> str:
+    return f"{q.resolution_criteria or ''}\n{q.fine_print or ''}"
+
+
+def _question_block(q: MetaculusQuestion) -> str:
+    return clean_indents(
+        f"""
+        Question:
+        {q.question_text}
+
+        Background:
+        {q.background_info}
+
+        Resolution criteria (not yet satisfied):
+        {q.resolution_criteria}
+
+        Fine print:
+        {q.fine_print}
+        """
+    )
+
+
+# ------------------------------------------------------------ bookkeeping
+
+
+@dataclass
+class SampleRecord:
+    value: object
+    passed_first: bool
+    passed_retry: bool
+    first: str
+    final: str
+
+    @property
+    def passed(self) -> bool:
+        return self.passed_first or self.passed_retry
+
+
+@dataclass
+class QuestionGateLog:
+    samples: list[SampleRecord] = field(default_factory=list)
+    aggregation: str = ""
+    fallback_applied: bool = False
+
+
+# --------------------------------------------------------------------- bot
+
+
+class GateBot(ForecastBot):
+    _max_concurrent_questions = 1
+    _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
+    _research_cache: dict[int, str] = {}
+    _research_lock = asyncio.Lock()
+
+    def __init__(self, *, gate_enabled: bool, bot_label: str, **kwargs):
+        kwargs.setdefault("llms", llm_config())
+        super().__init__(**kwargs)
+        self.gate_enabled = gate_enabled
+        self.bot_label = bot_label
+        self.gate_logs: dict[int, QuestionGateLog] = {}
+
+    @classmethod
+    def _llm_config_defaults(cls) -> dict[str, str | GeneralLlm | None]:
+        return llm_config()
+
+    # ------------------------------------------------------------ research
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        key = question.id_of_question or hash(question.question_text)
+        async with self._research_lock:
+            if key in self._research_cache:
+                return self._research_cache[key]
+        async with self._concurrency_limiter:
+            parts: list[str] = []
+            for src in research_sources():
+                try:
+                    if src == "asknews":
+                        txt = await asknews_latest(question.question_text)
+                        parts.append(f"## AskNews articles (last 48 hours)\n{txt}")
+                    elif src == "asknews_full":
+                        # latest (1 call) + archive (5 calls) = 6 calls per question
+                        txt = await AskNewsSearcher().call_preconfigured_version(
+                            "asknews/news-summaries", question.question_text
+                        )
+                        parts.append(f"## AskNews articles\n{txt}")
+                    elif src == "llm":
+                        prompt = clean_indents(
+                            f"""
+                            You are a research assistant to a superforecaster. Do not forecast.
+                            Search the web and report the most relevant, most recent facts for the
+                            question below. For every fact, give one sentence quoted exactly from
+                            the source and the source URL and date. Include any data needed for a
+                            base rate (how often similar things happened). Note whether the
+                            resolution criteria already appear met.
+
+                            {_question_block(question)}
+
+                            Today is {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.
+                            """
+                        )
+                        txt = await call_llm(self.get_llm("researcher", "llm"), prompt)
+                        parts.append(f"## Web search notes\n{txt}")
+                except Exception as e:  # one source failing must not kill the question
+                    logger.warning(f"research source {src} failed for {question.page_url}: {e}")
+            research = "\n\n".join(parts)
+            async with self._research_lock:
+                self._research_cache[key] = research
+            return research
+
+    # ------------------------------------------------------------ gate core
+
+    def _gate_source(self, q: MetaculusQuestion, research: str) -> str:
+        return f"{research}\n\n{_question_block(q)}"
+
+    def _log(self, q: MetaculusQuestion) -> QuestionGateLog:
+        key = q.id_of_question or 0
+        return self.gate_logs.setdefault(key, QuestionGateLog())
+
+    async def _sample(self, q: MetaculusQuestion, prompt: str, research: str, parse_and_range):
+        """One forecast sample with gate (and one retry when enforced)."""
+        llm = self.get_llm("default", "llm")
+        text = await call_llm(llm, prompt)
+        value, rng = await parse_and_range(text)
+        g1 = run_gate(text, self._gate_source(q, research), _criteria_text(q), rng)
+        final_text, final_value, g_final, retry_ok = text, value, g1, False
+
+        if not g1.ok and self.gate_enabled:
+            retry_prompt = clean_indents(
+                f"""
+                {prompt}
+
+                ---
+                Your previous draft is below. An automatic review rejected it:
+                {g1.feedback()}
+
+                Rewrite the whole answer in the required structure and fix every problem.
+                Previous draft:
+                {text}
+                """
+            )
+            text2 = await call_llm(llm, retry_prompt)
+            value2, rng2 = await parse_and_range(text2)
+            g2 = run_gate(text2, self._gate_source(q, research), _criteria_text(q), rng2)
+            if value2 is not None:
+                final_text, final_value, g_final = text2, value2, g2
+            retry_ok = g2.ok
+
+        if final_value is None:
+            raise ValueError(f"could not parse a forecast; gate: {g_final.summary()}")
+
+        rec = SampleRecord(
+            value=final_value,
+            passed_first=g1.ok,
+            passed_retry=retry_ok,
+            first=g1.summary(),
+            final=g_final.summary(),
+        )
+        self._log(q).samples.append(rec)
+        status = (
+            "PASS" if g1.ok else ("PASS after retry" if retry_ok else "FAIL")
+        ) if self.gate_enabled else f"shadow: {g1.summary()}"
+        note = f"\n\nREVIEW GATE ({'enforced' if self.gate_enabled else 'shadow only'}): {status}"
+        if not g1.ok:
+            note += f"\nfirst draft: {g1.summary()}"
+        return final_value, final_text + note
+
+    # ------------------------------------------------------------- binary
+
+    async def _run_forecast_on_binary(self, question: BinaryQuestion, research: str):
+        prompt = clean_indents(
+            f"""
+            You are a professional forecaster.
+            {_question_block(question)}
+
+            Research:
+            {research or 'NONE'}
+
+            Today is {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.
+            Good forecasters put extra weight on the status quo because the world changes slowly.
+
+            {STRUCTURE}
+
+            The last line is your final answer: "Probability: NN%" (a number from 1 to 99).
+            """
+        )
+
+        async def parse_and_range(text: str):
+            p = parse_binary(text)
+            if p is None:
+                try:
+                    from forecasting_tools import BinaryPrediction
+
+                    bp = await structure_output(text, BinaryPrediction, model=self.get_llm("parser", "llm"))
+                    p = bp.prediction_in_decimal
+                except Exception:
+                    p = None
+            rng = g_range_binary(p)
+            if p is not None:
+                p = min(0.99, max(0.01, p))
+            return p, rng
+
+        value, text = await self._sample(question, prompt, research, parse_and_range)
+        return ReasonedPrediction(prediction_value=value, reasoning=text)
+
+    # ---------------------------------------------------- multiple choice
+
+    async def _run_forecast_on_multiple_choice(self, question: MultipleChoiceQuestion, research: str):
+        prompt = clean_indents(
+            f"""
+            You are a professional forecaster.
+            {_question_block(question)}
+
+            The options are: {question.options}
+
+            Research:
+            {research or 'NONE'}
+
+            Today is {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.
+            Weight the status quo, and leave some probability on unexpected options.
+
+            {STRUCTURE}
+
+            End with one line per option, in this order {question.options}, written as
+            <option name>: NN%
+            The percentages must add up to 100.
+            """
+        )
+
+        async def parse_and_range(text: str):
+            probs = parse_mc(text, question.options)
+            if probs is None:
+                try:
+                    pol = await structure_output(text, PredictedOptionList, model=self.get_llm("parser", "llm"))
+                    probs = {o.option_name: o.probability for o in pol.predicted_options}
+                except Exception:
+                    probs = None
+            rng = g_range_mc(probs, question.options)
+            if probs is None or set(probs) != set(question.options):
+                return None, rng
+            s = sum(probs.values()) or 1.0
+            pol = PredictedOptionList(
+                predicted_options=[PredictedOption(option_name=k, probability=v / s) for k, v in probs.items()]
+            )
+            return pol, rng
+
+        value, text = await self._sample(question, prompt, research, parse_and_range)
+        return ReasonedPrediction(prediction_value=value, reasoning=text)
+
+    # ------------------------------------------------------------ numeric
+
+    def _bounds_text(self, q: NumericQuestion | DateQuestion) -> str:
+        if isinstance(q, DateQuestion):
+            lo, hi, unit = q.lower_bound.date().isoformat(), q.upper_bound.date().isoformat(), ""
+        else:
+            lo = q.nominal_lower_bound if q.nominal_lower_bound is not None else q.lower_bound
+            hi = q.nominal_upper_bound if q.nominal_upper_bound is not None else q.upper_bound
+            unit = q.unit_of_measure or ""
+        lo_t = (
+            f"The question creator thinks the value is likely not lower than {lo} {unit}."
+            if q.open_lower_bound
+            else f"The value cannot be lower than {lo} {unit}."
+        )
+        hi_t = (
+            f"The question creator thinks the value is likely not higher than {hi} {unit}."
+            if q.open_upper_bound
+            else f"The value cannot be higher than {hi} {unit}."
+        )
+        return f"{lo_t}\n{hi_t}"
+
+    async def _numeric_like(self, question, research: str, is_date: bool):
+        fmt = (
+            "Percentile 10: YYYY-MM-DD\nPercentile 20: YYYY-MM-DD\nPercentile 40: YYYY-MM-DD\n"
+            "Percentile 60: YYYY-MM-DD\nPercentile 80: YYYY-MM-DD\nPercentile 90: YYYY-MM-DD"
+            if is_date
+            else "Percentile 10: <number>\nPercentile 20: <number>\nPercentile 40: <number>\n"
+            "Percentile 60: <number>\nPercentile 80: <number>\nPercentile 90: <number>"
+        )
+        units = "" if is_date else f"Units for the answer: {question.unit_of_measure or 'not stated (infer it)'}"
+        prompt = clean_indents(
+            f"""
+            You are a professional forecaster.
+            {_question_block(question)}
+            {units}
+
+            Research:
+            {research or 'NONE'}
+
+            Today is {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.
+            {self._bounds_text(question)}
+            Good forecasters set wide 10/90 intervals for unknown unknowns.
+            Write plain numbers in the requested units (no scientific notation, no words like million).
+            Values must increase from percentile 10 to percentile 90.
+
+            {STRUCTURE}
+            (also cover: trend continuation, and expert or market expectations)
+
+            End with exactly these lines, replacing each placeholder with your value:
+            {fmt}
+            """
+        )
+        lower = question.lower_bound.timestamp() if is_date else question.lower_bound
+        upper = question.upper_bound.timestamp() if is_date else question.upper_bound
+
+        async def parse_and_range(text: str):
+            pcts = parse_date_percentiles(text) if is_date else parse_numeric(text)
+            if pcts is None and not is_date:
+                try:
+                    pl = await structure_output(text, list[Percentile], model=self.get_llm("parser", "llm"))
+                    pcts = sorted((p.percentile, p.value) for p in pl)
+                except Exception:
+                    pcts = None
+            rng = g_range_numeric(pcts, lower, upper, question.open_lower_bound, question.open_upper_bound)
+            if pcts is None or not rng.ok and rng.detail.startswith("fewer"):
+                return None, rng
+            try:
+                dist = NumericDistribution.from_question(
+                    [Percentile(percentile=p, value=v) for p, v in pcts], question
+                )
+            except Exception as e:
+                rng.ok = False
+                rng.detail = f"distribution rejected: {e}"[:200]
+                return None, rng
+            return dist, rng
+
+        value, text = await self._sample(question, prompt, research, parse_and_range)
+        return ReasonedPrediction(prediction_value=value, reasoning=text)
+
+    async def _run_forecast_on_numeric(self, question: NumericQuestion, research: str):
+        return await self._numeric_like(question, research, is_date=False)
+
+    async def _run_forecast_on_date(self, question: DateQuestion, research: str):
+        return await self._numeric_like(question, research, is_date=True)
+
+    async def _run_forecast_on_conditional(self, question, research: str):
+        raise ValueError("conditional questions are not used in FutureEval; skipped")
+
+    # -------------------------------------------------------- aggregation
+
+    async def _aggregate_predictions(self, predictions, question: MetaculusQuestion):
+        log = self._log(question)
+        if not self.gate_enabled:
+            log.aggregation = "median of all samples (gate in shadow mode)"
+            return await super()._aggregate_predictions(predictions, question)
+
+        status = {id(s.value): s.passed for s in log.samples}
+        passing = [p for p in predictions if status.get(id(p), False)]
+        if passing:
+            log.aggregation = f"median of {len(passing)}/{len(predictions)} samples that passed the gate"
+            return await super()._aggregate_predictions(passing, question)
+
+        log.fallback_applied = True
+        agg = await super()._aggregate_predictions(predictions, question)
+        if isinstance(question, BinaryQuestion):
+            new = fallback.shrink_binary(float(agg))
+            log.aggregation = f"no sample passed; median {float(agg):.3f} shrunk to {new:.3f}"
+            return new
+        if isinstance(question, MultipleChoiceQuestion):
+            probs = {o.option_name: o.probability for o in agg.predicted_options}
+            mixed = fallback.mix_mc(probs)
+            log.aggregation = "no sample passed; median mixed 30% with uniform"
+            return PredictedOptionList(
+                predicted_options=[PredictedOption(option_name=k, probability=v) for k, v in mixed.items()]
+            )
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            pcts = [(p.percentile, p.value) for p in agg.declared_percentiles]
+            lo = question.lower_bound.timestamp() if isinstance(question, DateQuestion) else question.lower_bound
+            hi = question.upper_bound.timestamp() if isinstance(question, DateQuestion) else question.upper_bound
+            wide = fallback.widen_numeric(pcts, lo, hi, question.open_lower_bound, question.open_upper_bound)
+            log.aggregation = "no sample passed; median distribution widened 30%"
+            try:
+                return NumericDistribution.from_question(
+                    [Percentile(percentile=p, value=v) for p, v in wide], question
+                )
+            except Exception:
+                log.aggregation += " (widening rejected, kept median)"
+                return agg
+        return agg
+
+    # ------------------------------------------------------------ comment
+
+    def _create_comment(self, question, research_prediction_collections, aggregated_prediction, final_cost, time_spent_in_minutes):
+        base = super()._create_comment(
+            question, research_prediction_collections, aggregated_prediction, final_cost, time_spent_in_minutes
+        )
+        log = self._log(question)
+        lines = [
+            "# REVIEW GATE",
+            f"Mode: {'enforced' if self.gate_enabled else 'shadow only (this bot ignores the gate)'}",
+            "Checks: G-NOFAB quotes exist in retrieved research; G-NOLOSS criteria dates/thresholds addressed; "
+            "G-BASE base rate stated; G-RANGE probability rules; G-EMPTY no placeholders.",
+        ]
+        for i, s in enumerate(log.samples, 1):
+            lines.append(
+                f"- sample {i}: first try {s.first}"
+                + ("" if s.passed_first or not self.gate_enabled else f"; after retry {s.final}")
+            )
+        lines.append(f"Aggregation: {log.aggregation}")
+        return base + "\n\n" + "\n".join(lines)
+
+    # ------------------------------------------------------------- ledger
+
+    def ledger_row(self, report, tournament: str, published: bool) -> dict:
+        from forecasting_tools.data_models.data_organizer import DataOrganizer
+
+        q = report.question
+        log = self._log(q)
+        rtype = DataOrganizer.get_report_type_for_question_type(type(q))
+        return {
+            "bot": self.bot_label,
+            "gate_enforced": int(self.gate_enabled),
+            "tournament": tournament,
+            "post_id": q.id_of_post,
+            "question_id": q.id_of_question,
+            "question_type": type(q).__name__,
+            "url": q.page_url,
+            "title": (q.question_text or "")[:160],
+            "close_time": q.close_time.isoformat() if q.close_time else "",
+            "final_prediction": rtype.make_readable_prediction(report.prediction),
+            "n_samples": len(log.samples),
+            "n_pass_first_try": sum(s.passed_first for s in log.samples),
+            "n_pass_after_retry": sum((not s.passed_first) and s.passed_retry for s in log.samples),
+            "n_failed": sum(not s.passed for s in log.samples),
+            "fallback_applied": int(log.fallback_applied),
+            "gate_findings": " | ".join(s.first for s in log.samples)[:1000],
+            "models": os.getenv("BOT_MODEL", "") or str(self.get_llm("default", "model_name")),
+            "cost_usd": round(report.price_estimate or 0, 4),
+            "published": int(published),
+        }
+
+
+def median_or_none(xs):
+    return statistics.median(xs) if xs else None

@@ -1,0 +1,44 @@
+name: Compare gated vs ungated
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 3 * * 1" # weekly, Monday 03:30 UTC
+
+concurrency:
+  group: forecast-bots
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        run: uv sync --locked --no-dev
+      - name: Compare
+        run: uv run python scripts/compare_gate.py
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE }}
+      - name: Commit results
+        run: |
+          if [ -n "$(git status --porcelain data)" ]; then
+            git config user.name "forecast-bot"
+            git config user.email "forecast-bot@users.noreply.github.com"
+            git add data
+            git commit -m "compare: gate vs no-gate $(date -u +%Y-%m-%d)"
+            git pull --rebase --autostash
+            git push
+          fi

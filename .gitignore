@@ -174,3 +174,9 @@ cython_debug/
 
 # Local scratch/temp scripts
 temp/
+
+### metaculus-bot local ###
+research/
+.tools/
+*.gate.json
+*.gate.md

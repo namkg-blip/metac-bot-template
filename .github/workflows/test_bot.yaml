@@ -1,22 +1,22 @@
-name: Test Bot
+name: Test Bot (bot-testing-area, unscored)
 
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true = do not publish (only print forecasts)"
+        default: "false"
 
-# Add concurrency group to prevent parallel runs
 concurrency:
-  group: ${{ github.workflow }}
+  group: forecast-bots
   cancel-in-progress: false
 
-
-# Daily job to run the simple forecast bot
 jobs:
-  forecast_job:
-    runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
-    steps: # sets up the steps that will be run in order
-      # setup repository with all necessary dependencies - keep as is
-      - name: Check out repository
-        uses: actions/checkout@v4
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -26,17 +26,33 @@ jobs:
           version: "0.13.1"
       - name: Install dependencies
         run: uv sync --locked
-      - name: Run bot
+      - name: Unit tests (offline)
+        run: uv run python -m pytest -q -p no:asyncio tests
+      - name: Run bots on bot-testing-area
         run: |
-          uv run python main.py --mode test_questions
-        # this reads the environment variables from the github repository.
-        # Store under Settings --> Secrets and variables --> Actions
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            uv run python main.py --mode test_questions --dry-run
+          else
+            uv run python main.py --mode test_questions
+          fi
         env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
-          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
-          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          BOT_MODEL: ${{ vars.BOT_MODEL }}
+          BOT_RESEARCH_MODEL: ${{ vars.BOT_RESEARCH_MODEL }}
+          BOT_PARSER_MODEL: ${{ vars.BOT_PARSER_MODEL }}
+          RESEARCH_MODE: ${{ vars.RESEARCH_MODE || 'auto' }}
+          LLM_RPM: ${{ vars.LLM_RPM || '8' }}
+          SAMPLES_PER_QUESTION: ${{ vars.SAMPLES_PER_QUESTION || '3' }}
+      - name: Keep test ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-runs
+          path: data/test_runs.csv
+          if-no-files-found: ignore

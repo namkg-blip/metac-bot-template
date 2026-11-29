@@ -1,0 +1,63 @@
+name: Forecast (gated + ungated bots)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Questions stay open 3 hours (was 1.5 h). Two entries per hour; GitHub may delay or drop
+    # scheduled runs, so two entries give slack. Already-forecasted questions are skipped.
+    - cron: "11 * * * *"
+    - cron: "41 * * * *"
+
+concurrency:
+  group: forecast-bots
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  forecast:
+    # Kill switch: set repository variable BOTS_ENABLED to "false" to pause without editing code.
+    if: vars.BOTS_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        run: uv sync --locked --no-dev
+      - name: Run bots
+        run: uv run python main.py --mode tournament
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          ENABLE_SEASONAL: ${{ vars.ENABLE_SEASONAL }}
+          SEASONAL_TOURNAMENT_ID: ${{ vars.SEASONAL_TOURNAMENT_ID }}
+          BOT_MODEL: ${{ vars.BOT_MODEL }}
+          BOT_RESEARCH_MODEL: ${{ vars.BOT_RESEARCH_MODEL }}
+          BOT_PARSER_MODEL: ${{ vars.BOT_PARSER_MODEL }}
+          RESEARCH_MODE: ${{ vars.RESEARCH_MODE || 'auto' }}
+          LLM_RPM: ${{ vars.LLM_RPM || '8' }}
+          SAMPLES_PER_QUESTION: ${{ vars.SAMPLES_PER_QUESTION || '3' }}
+      - name: Commit ledger
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain data)" ]; then
+            git config user.name "forecast-bot"
+            git config user.email "forecast-bot@users.noreply.github.com"
+            git add data
+            git commit -m "ledger: forecasts $(date -u +%Y-%m-%dT%H:%MZ)"
+            git pull --rebase --autostash
+            git push
+          fi
