@@ -111,6 +111,31 @@ def build_bots(publish: bool) -> list[GateBot]:
     return bots
 
 
+def bot_username(token: str) -> str:
+    import requests
+
+    base = os.getenv("METACULUS_API_BASE_URL", "https://www.metaculus.com/api").rstrip("/")
+    r = requests.get(f"{base}/users/me/", headers={"Authorization": f"Token {token}"}, timeout=30)
+    r.raise_for_status()
+    return str(r.json().get("username", ""))
+
+
+def verify_identities(bots: list[GateBot]) -> None:
+    """Stop if the tokens are swapped: the gated bot must be the primary (no -v2 suffix)."""
+    names = {}
+    for bot in bots:
+        names[bot.bot_label] = bot_username(bot.metaculus_client.token)
+        logger.info(f"[{bot.bot_label}] token belongs to bot account '{names[bot.bot_label]}'")
+    gated = names.get("gated", "")
+    if gated.lower().endswith("-v2"):
+        raise SystemExit(
+            f"METACULUS_TOKEN belongs to '{gated}' (secondary). Swap the two bot tokens in GitHub Secrets."
+        )
+    ungated = names.get("ungated")
+    if ungated is not None and ungated == gated:
+        raise SystemExit("Both tokens belong to the same bot account. Use the -v2 bot's key for the second token.")
+
+
 async def run_all(plan, publish: bool, tag: str):
     all_reports = []
     for bot, tid, questions in plan:
@@ -155,6 +180,7 @@ def main() -> None:
     reforecast = args.mode == "test_questions"  # re-forecasting allowed only in the testing area
 
     bots = build_bots(publish)
+    verify_identities(bots)
     plan = []
     for bot in bots:
         bot.skip_previously_forecasted_questions = not reforecast
