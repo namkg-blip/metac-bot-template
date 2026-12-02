@@ -31,7 +31,7 @@ from datetime import date, datetime
 
 _QUOTE_CHARS = {
     "“": '"', "”": '"', "‘": "'", "’": "'",
-    "–": "-", "—": "-", " ": " ", "…": "...",
+    "–": "-", "—": "-", "−": "-", " ": " ", "…": "...",
 }
 
 
@@ -181,8 +181,11 @@ def quote_in_source(quote: str, source_tokens: list[str]) -> bool:
 
 
 def g_nofab(rationale: str, research: str, question_text: str = "") -> GateFinding:
-    """Zero fabricated quotes. When research exists, at least one quote must come
-    from the research itself (quoting only the question text is not evidence)."""
+    """Zero fabricated quotes: every quote must appear verbatim in the research or the
+    question text. Inspection 2026-12-02: the earlier extra rule "at least one quote
+    must come from the research" failed honest drafts whenever the retrieved news was
+    off-topic and the only usable facts were in the question background (46836), so
+    it was dropped. The count of research quotes is still reported."""
     quotes = extract_quotes(rationale)
     has_research = len(normalize(research)) >= 200
     rt, qt = tokens(research), tokens(question_text)
@@ -195,8 +198,6 @@ def g_nofab(rationale: str, research: str, question_text: str = "") -> GateFindi
     missing = [q[:80] for q in quotes if q not in from_research and q not in from_question]
     if missing:
         return GateFinding("G-NOFAB", False, f"{len(missing)}/{len(quotes)} quotes not in research", missing)
-    if has_research and not from_research:
-        return GateFinding("G-NOFAB", False, "no quote comes from the research (only question text quoted)")
     return GateFinding("G-NOFAB", True, f"{len(from_research)} research quotes, {len(from_question)} question quotes, all grounded")
 
 
@@ -271,36 +272,99 @@ def _clean(text: str) -> str:
     return _TIME.sub(" ", text)
 
 
-def criteria_must_tokens(criteria_text: str) -> tuple[set[date], list[str]]:
-    """Dates and numeric thresholds a rationale must engage with (no cap on count)."""
-    criteria_text = _clean(criteria_text)
-    dates = _dates_in(criteria_text)
-    date_spans = set()
+# Inspection 2026-12-02 (MiniBench round 1): the old rule required every number and
+# date anywhere in the criteria and fine print. Auto-written MiniBench criteria are
+# full of worked examples ("a listed value of 3,120,000 resolves as ..."), unit
+# conversions ("multiplied by 10"), background levels and fallback-rule dates, so
+# honest drafts failed. Now only the operative condition counts:
+#   - sentences that are conditional fallbacks (start with If/Unless/Should/...) or
+#     worked examples (for example, e.g., means, multiplied by, ...) are skipped,
+#     and text in parentheses is dropped;
+#   - a number counts only next to a comparison ("at least 3", "400 or above",
+#     "between 2 and 5"); a bare year never counts as a number (dates cover time);
+#   - dates count from the remaining sentences;
+#   - dates and numbers in the question title always count.
+_FALLBACK_START = re.compile(r"^\W*(?:if|unless|should|in the event|otherwise|in case|where)\b", re.I)
+_EXAMPLE = re.compile(
+    r"\b(?:for example|for instance|e\.g\.|i\.e\.|such as|means|multiplied by|divided by|"
+    r"converted|would resolve as|resolves as \S*\d)",
+    re.I,
+)
+_COMPARATOR_BEFORE = re.compile(
+    r"(?:at least|at most|no (?:more|fewer|less) than|more than|fewer than|less than|greater than|"
+    r"higher than|lower than|above|below|over|under|exceed(?:s|ing)?|reach(?:es|ing)?|"
+    r"surpass(?:es|ing)?|tops?|between|threshold of|[<>]=?|[≥≤])\s*(?:the\s+)?[$€£]?\s*$",
+    re.I,
+)
+_COMPARATOR_AFTER = re.compile(
+    r"^\s*(?:%|percent|bp|basis points|\w+){0,3}?\s*or (?:more|higher|above|greater|over|below|lower|less|fewer|under)\b",
+    re.I,
+)
+_BETWEEN = re.compile(r"\bbetween\s+[$€£]?(\d[\d,.]*%?)\s+and\s+[$€£]?(\d[\d,.]*%?)", re.I)
+
+
+def _operative_sentences(text: str) -> list[str]:
+    text = re.sub(r"\([^()]*\)", " ", _clean(text))
+    parts = re.split(r"(?<=[.;:])\s+|\n+", text)
+    return [p for p in parts if p.strip() and not _FALLBACK_START.match(p) and not _EXAMPLE.search(p)]
+
+
+def _threshold_numbers(sentence: str) -> list[str]:
+    date_spans: set[int] = set()
     for pat in _DATE_PATTERNS:
-        for m in pat.finditer(criteria_text):
+        for m in pat.finditer(sentence):
             date_spans.update(range(m.start(), m.end()))
-    nums: list[str] = []
-    for m in _NUMBER.finditer(criteria_text):
+    out: list[str] = []
+    for m in _NUMBER.finditer(sentence):
         if any(i in date_spans for i in range(m.start(), m.end())):
             continue
         tok = m.group(0).strip()
-        v = _num_value(tok)
-        if v is None:
+        if _YEAR.match(tok) or _num_value(tok) is None:
             continue
-        if _YEAR.match(tok):
-            nums.append(tok)  # bare years still matter ("in 2027")
-        elif v not in (0, 1) and tok not in nums:
-            nums.append(tok)
-    for m in _SMALL_THRESHOLD.finditer(criteria_text):
-        if m.group(1) not in nums:
-            nums.append(m.group(1))
-    # drop long IDs that are obviously not conditions
-    nums = [n for n in nums if len(re.sub(r"\D", "", n)) <= 12]
-    return dates, nums
+        before, after = sentence[max(0, m.start() - 40) : m.start()], sentence[m.end() : m.end() + 40]
+        if _COMPARATOR_BEFORE.search(before) or _COMPARATOR_AFTER.match(after):
+            out.append(tok)
+    for a, b in _BETWEEN.findall(sentence):
+        out += [a.rstrip(".,"), b.rstrip(".,")]
+    out += [m.group(1) for m in _SMALL_THRESHOLD.finditer(sentence)]
+    return out
 
 
-def g_noloss(rationale: str, criteria_text: str) -> GateFinding:
-    dates, nums = criteria_must_tokens(criteria_text)
+def _title_numbers(title: str) -> list[str]:
+    t = _clean(title)
+    spans: set[int] = set()
+    for pat in _DATE_PATTERNS:
+        for m in pat.finditer(t):
+            spans.update(range(m.start(), m.end()))
+    out = []
+    for m in _NUMBER.finditer(t):
+        tok = m.group(0).strip()
+        if any(i in spans for i in range(m.start(), m.end())) or _YEAR.match(tok):
+            continue
+        out.append(tok)
+    return out
+
+
+def criteria_must_tokens(criteria_text: str, title: str = "") -> tuple[set[date], list[str]]:
+    """Dates and threshold numbers of the operative resolution condition (see notes above)."""
+    dates: set[date] = set(_dates_in(_clean(title)))
+    nums: list[str] = _title_numbers(title)
+    for s in _operative_sentences(criteria_text):
+        dates |= _dates_in(s)
+        nums += _threshold_numbers(s)
+    seen: set[float] = set()
+    out: list[str] = []
+    for n in nums:
+        v = _num_value(n)
+        if v is None or v in seen or len(re.sub(r"\D", "", n)) > 12:
+            continue
+        seen.add(v)
+        out.append(n)
+    return dates, out
+
+
+def g_noloss(rationale: str, criteria_text: str, title: str = "") -> GateFinding:
+    dates, nums = criteria_must_tokens(criteria_text, title)
     if not dates and not nums:
         return GateFinding("G-NOLOSS", True, "no dated/numeric conditions in criteria")
     # final-answer lines (Probability / Percentile) do not count as addressing a condition
@@ -426,11 +490,12 @@ def run_gate(
     criteria_text: str,
     range_finding: GateFinding,
     question_text: str = "",
+    title: str = "",
 ) -> GateResult:
     return GateResult(
         [
             g_nofab(rationale, research, question_text),
-            g_noloss(rationale, criteria_text),
+            g_noloss(rationale, criteria_text, title),
             g_base(rationale),
             range_finding,
             g_empty(rationale),

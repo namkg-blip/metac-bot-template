@@ -272,7 +272,10 @@ STRUCTURE = clean_indents(
 
 
 def _criteria_text(q: MetaculusQuestion) -> str:
-    return f"{q.resolution_criteria or ''}\n{q.fine_print or ''}"
+    # G-NOLOSS reads the resolution criteria only; fine print is mostly edge cases,
+    # background levels and fallback rules (inspection 2026-12-02). The prompt still
+    # shows the fine print.
+    return q.resolution_criteria or ""
 
 
 def _group_label(q: MetaculusQuestion) -> str:
@@ -404,7 +407,7 @@ class GateBot(ForecastBot):
         llm = self.get_llm("default", "llm")
         text = await call_llm(llm, prompt)
         value, rng = await parse_and_range(text)
-        g1 = run_gate(text, research, _criteria_text(q), rng, _question_block(q))
+        g1 = run_gate(text, research, _criteria_text(q), rng, _question_block(q), q.question_text or "")
         final_text, final_value, g_final, retry_ok = text, value, g1, False
         retry_note = ""
 
@@ -424,7 +427,7 @@ class GateBot(ForecastBot):
             )
             text2 = await call_llm(llm, retry_prompt)
             value2, rng2 = await parse_and_range(text2)
-            g2 = run_gate(text2, research, _criteria_text(q), rng2, _question_block(q))
+            g2 = run_gate(text2, research, _criteria_text(q), rng2, _question_block(q), q.question_text or "")
             if value2 is not None:
                 final_text, final_value, g_final = text2, value2, g2
                 retry_ok = g2.ok

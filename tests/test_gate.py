@@ -152,10 +152,11 @@ def test_symbol_only_quote_rejected():
     assert not g_nofab(_ev("------------"), RESEARCH).ok
 
 
-def test_question_only_quote_not_enough():
+def test_question_only_quote_is_grounded():
+    # inspection 2026-12-02: quoting only the question background is not fabrication
     qtext = "Will the central bank cut its policy rate below 4.25 percent before April 2027?"
     f = g_nofab(_ev(qtext), RESEARCH, qtext)
-    assert not f.ok and "only question" in f.detail
+    assert f.ok and "0 research quotes" in f.detail
 
 
 def test_inner_quotes_kept():
@@ -210,3 +211,47 @@ def test_numeric_last_block_and_units():
     txt = "draft Percentile 10: 5 million\n...\nPercentile 10: 1\nPercentile 50: 2\nPercentile 90: 3"
     assert parse_numeric(txt) == [(0.1, 1.0), (0.5, 2.0), (0.9, 3.0)]
     assert parse_numeric("Percentile 10: 1.5 B\nPercentile 50: 2 B\nPercentile 90: 3 B") is None
+
+
+# ---- real MiniBench criteria (inspection 2026-12-02): examples, conversions,
+# background levels and fallback dates are not conditions
+
+def _fixture(name):
+    from pathlib import Path
+
+    return (Path(__file__).parent / "fixtures" / name).read_text(encoding="utf-8")
+
+
+def test_minibench_46833_examples_not_required():
+    crit = _fixture("minibench_46833.txt").splitlines()[0]  # resolution criteria paragraph
+    title = "What will the Tehran free-market US dollar sell rate be, in rials, on 10 December 2026?"
+    dates, nums = criteria_must_tokens(crit, title)
+    assert {d.isoformat() for d in dates} == {"2026-12-10"}
+    assert nums == []
+
+
+def test_minibench_46840_only_real_threshold():
+    crit = _fixture("minibench_46840.txt").splitlines()[0]
+    title = "Will Oracle's 5-year CDS spread be at or above 400 basis points on 10 December 2026?"
+    dates, nums = criteria_must_tokens(crit, title)
+    assert {d.isoformat() for d in dates} == {"2026-12-10"}
+    assert [float(n.replace(",", "")) for n in nums] == [400.0]
+
+
+def test_minibench_honest_draft_passes():
+    crit = _fixture("minibench_46833.txt").splitlines()[0]
+    title = "What will the Tehran free-market US dollar sell rate be, in rials, on 10 December 2026?"
+    draft = "CRITERIA CHECK: sell rate on 10 December 2026 -> about 3.1 million rials"
+    assert g_noloss(draft, crit, title).ok
+
+
+def test_threshold_after_number_and_between():
+    _, nums = criteria_must_tokens("Resolves Yes if the approval rating is 42% or higher.")
+    assert nums == ["42%"]
+    _, nums = criteria_must_tokens("Resolves Yes if between 12 and 20 launches occur.")
+    assert nums == ["12", "20"]
+
+
+def test_unicode_minus_quote_matches():
+    src = ("The CPI monthly change was " + chr(0x2212) + "0.3 percent in July according to the agency. ") * 5
+    assert g_nofab(_ev("The CPI monthly change was -0.3 percent in July"), src).ok
