@@ -5,12 +5,14 @@ adapted to forecasting. Every check here is a plain string/number test, so the
 same input always gives the same verdict, and no LLM is involved in judging.
 
 Checks
-  G-NOFAB   every quoted evidence sentence must exist in the research text the
-            bot actually retrieved (zero fabricated quotes), and at least one
-            quote is required when research is non-empty.
-  G-NOLOSS  key tokens of the resolution criteria (dates and numeric thresholds;
-            clock times and URLs ignored) must be addressed in the rationale (zero dropped
-            conditions).
+  G-NOFAB   every quoted evidence sentence must exist verbatim in the research
+            the bot retrieved or in the question text (zero fabricated quotes); at
+            least one quote is required when research is non-empty. Since
+            2026-12-02 the quotes may all come from the question text.
+  G-NOLOSS  the operative condition of the resolution criteria (title dates and
+            numbers, deadlines, comparison thresholds; worked examples, unit
+            conversions, fallback rules and fine print ignored, rules of 2026-12-02)
+            must be addressed in the rationale (zero dropped conditions).
   G-BASE    the rationale must state a base rate with a number.
   G-RANGE   the probability/distribution must satisfy range and sum rules.
   G-EMPTY   no template placeholders left in the rationale.
@@ -79,6 +81,14 @@ class GateResult:
             f"{f.gate}: {f.detail}" + (f" [{', '.join(f.items[:4])}]" if f.items else "")
             for f in self.failed
         )
+
+    def evidence_note(self) -> str:
+        """G-NOFAB detail even on PASS (research vs question quote counts), so the use of
+        research stays visible in the comment after the 2026-12-02 change."""
+        for f in self.findings:
+            if f.gate == "G-NOFAB":
+                return f.detail
+        return ""
 
     def feedback(self) -> str:
         """Instructions handed back to the LLM on a retry."""
@@ -226,7 +236,8 @@ _MONTH_NUM = {
     for m in names
 }
 _NUMBER = re.compile(
-    r"(?<![\w.])[$€£]?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|(?<![\w.])[$€£]?\d+(?:\.\d+)?\s?%|(?<![\w.])[$€£]?\d+\.\d+(?![\w.])|(?<![\w.])\d{2,}(?![\w.])"
+    # a sentence-final period is not part of the number ("above 400." -> 400); inspection r3
+    r"(?<![\w.])[$€£]?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|(?<![\w.])[$€£]?\d+(?:\.\d+)?\s?%|(?<![\w.])[$€£]?\d+\.\d+(?!\w|\.\d)|(?<![\w.])[$€£]?\d{2,}(?!\w|\.\d)"
 )
 _YEAR = re.compile(r"^(19|20)\d{2}$")
 
@@ -249,14 +260,14 @@ def _dates_in(text: str) -> set[date]:
 
 
 def _num_value(tok: str) -> float | None:
-    t = re.sub(r"[$€£,%\s]", "", tok)
+    t = re.sub(r"[$€£¥₩,%\s]", "", tok)
     try:
         return float(t)
     except ValueError:
         return None
 
 
-_URL = re.compile(r"https?://\S+|www\.\S+")
+_URL = re.compile(r"https?://[^\s()]+|www\.[^\s()]+")  # stop at brackets: "(https://x/a). It ..."
 _TIME = re.compile(r"T?\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:Z|UTC|GMT|[ap]\.?m\.?)?", re.I)
 _SMALL_THRESHOLD = re.compile(
     r"\b(?:at least|at most|more than|fewer than|less than|greater than|below|above|over|under|exceeds?|reach(?:es)?)\s+(\d)(?![\d.,])(?!\s*%)",
@@ -267,7 +278,8 @@ _ANSWER_LINE = re.compile(r"^\s*(?:[-*]\s*)?(?:percentile\s*\d+|probability)\s*[
 
 def _clean(text: str) -> str:
     """Drop URLs and clock times so their digits are not read as conditions."""
-    text = normalize_quotes_only(text).replace(" percent", "%").replace(" per cent", "%")
+    text = normalize_quotes_only(text)
+    text = re.sub(r" (?:percent|per cent)\b", "%", text)  # not "percentage points" (inspection r3)
     text = _URL.sub(" ", text)
     return _TIME.sub(" ", text)
 
@@ -277,36 +289,96 @@ def _clean(text: str) -> str:
 # full of worked examples ("a listed value of 3,120,000 resolves as ..."), unit
 # conversions ("multiplied by 10"), background levels and fallback-rule dates, so
 # honest drafts failed. Now only the operative condition counts:
-#   - sentences that are conditional fallbacks (start with If/Unless/Should/...) or
-#     worked examples (for example, e.g., means, multiplied by, ...) are skipped,
-#     and text in parentheses is dropped;
+#   - text in parentheses is dropped;
+#   - a clause (split at , and ;) is dropped when it is a worked example (for
+#     example, e.g., means, multiplied by, would resolve as, ...); the rest of the
+#     sentence stays (inspection r3: dropping the whole sentence lost real conditions);
+#   - a sentence that starts with If/Unless/In the event is dropped only when it is a
+#     fallback rule (instead, annulled, unavailable, never, waits, ...); an "If ...,
+#     resolves Yes" main condition stays;
 #   - a number counts only next to a comparison ("at least 3", "400 or above",
 #     "between 2 and 5"); a bare year never counts as a number (dates cover time);
-#   - dates count from the remaining sentences;
+#   - dates count from the remaining clauses, including month-year deadlines
+#     ("by December 2027");
 #   - dates and numbers in the question title always count.
-_FALLBACK_START = re.compile(r"^\W*(?:if|unless|should|in the event|otherwise|in case|where)\b", re.I)
+GATE_RULES_VERSION = "2026-12-02"
+# a sentence with a conditional word anywhere AND a fallback cue is a fallback rule
+# ("In the case of a delay, ... is used"; "... uses the 17 December price if 10 December
+# is unavailable"); inspection r3
+_FALLBACK_START = re.compile(r"\b(?:if|unless|in the event|in (?:the )?case|otherwise|when no|alternatively)\b", re.I)
+_FALLBACK_CUE = re.compile(
+    r"\b(?:instead|annul+ed|unavailable|no longer|discontinued|never|waits?|fails? to|"
+    r"not (?:published|available|posted|reported|released)|no (?:price|figure|value|data|such)|otherwise)\b",
+    re.I,
+)
 _EXAMPLE = re.compile(
-    r"\b(?:for example|for instance|e\.g\.|i\.e\.|such as|means|multiplied by|divided by|"
-    r"converted|would resolve as|resolves as \S*\d)",
+    r"\b(?:for example|for instance|means|multiplied by|divided by|would resolve as|"
+    r"resolves as \S*\d|a listed (?:value|figure|price))",
     re.I,
 )
 _COMPARATOR_BEFORE = re.compile(
-    r"(?:at least|at most|no (?:more|fewer|less) than|more than|fewer than|less than|greater than|"
-    r"higher than|lower than|above|below|over|under|exceed(?:s|ing)?|reach(?:es|ing)?|"
-    r"surpass(?:es|ing)?|tops?|between|threshold of|[<>]=?|[≥≤])\s*(?:the\s+)?[$€£]?\s*$",
+    r"(?<![a-z])(?:at least|at most|no (?:more|fewer|less) than|more than|fewer than|less than|greater than|"
+    r"higher than|lower than|above|below|over|under|exceed(?:s|ing|ed)?|reach(?:es|ing)?|hits?|"
+    r"cross(?:es|ing)?|rises? to|falls? to|drops? to|surpass(?:es|ing)?|tops|between|"
+    r"threshold of|level of|[<>]=?|[≥≤])(?:\s+or equal to)?\s*(?:the\s+)?"
+    r"(?:usd|us\$|eur|gbp|jpy|krw|[$€£¥₩])?\s*[-+]?\s*$",
     re.I,
 )
 _COMPARATOR_AFTER = re.compile(
-    r"^\s*(?:%|percent|bp|basis points|\w+){0,3}?\s*or (?:more|higher|above|greater|over|below|lower|less|fewer|under)\b",
+    r"^\s*(?:(?:%|bp|\w+)\s*){0,3}?(?:or|and) (?:more|higher|above|greater|over|below|lower|less|fewer|under)\b"
+    r"|^\s*(?:(?:%|bp|\w+)\s*){0,2}?is (?:crossed|reached|exceeded|breached)\b",
     re.I,
 )
-_BETWEEN = re.compile(r"\bbetween\s+[$€£]?(\d[\d,.]*%?)\s+and\s+[$€£]?(\d[\d,.]*%?)", re.I)
+_CUR = r"(?:usd\s*|us\$|[$€£¥₩])?"
+_BETWEEN = re.compile(
+    rf"\bbetween\s+{_CUR}([-+]?\d[\d,.]*%?)(?:\s+[^\W\d]+){{0,3}}?\s+and\s+{_CUR}([-+]?\d[\d,.]*%?)", re.I
+)
+# any number including a single digit (single digits count only next to a comparison)
+_ANYNUM = re.compile(_NUMBER.pattern + r"|(?<![\w.,])[$€£¥]?\d(?!\w|[.,]\d)")
+_YEAR_DEADLINE = re.compile(r"\b(?:by|before|until|through|after|during|end of|no later than)\s+(?:the end of\s+)?((?:19|20)\d{2})\b", re.I)
 
 
-def _operative_sentences(text: str) -> list[str]:
-    text = re.sub(r"\([^()]*\)", " ", _clean(text))
-    parts = re.split(r"(?<=[.;:])\s+|\n+", text)
-    return [p for p in parts if p.strip() and not _FALLBACK_START.match(p) and not _EXAMPLE.search(p)]
+def _signed(text: str, m: re.Match) -> str:
+    """Keep a leading minus/plus that belongs to the number ("below -0.5%")."""
+    tok, i = m.group(0).strip(), m.start()
+    if i >= 1 and text[i - 1] in "-+" and (i == 1 or text[i - 2] in " ([") and tok[0].isdigit():
+        return text[i - 1] + tok
+    return tok
+
+
+_ABBREV = [
+    (re.compile(r"\be\.g\.", re.I), "for example"),
+    (re.compile(r"\bi\.e\.", re.I), "that is"),
+    (re.compile(rf"\b({_MONTHS})\.", re.I), r"\1"),
+    (re.compile(r"\b(U\.S|U\.K|No|vs|approx|St|Inc|Corp|Ltd|Co|Jr|Sr|Dr|Mr|Ms)\.", re.I), lambda m: m.group(1).replace(".", "")),
+]
+_MONTH_YEAR = re.compile(rf"\b(?:by|before|until|through|in|during|end of|no later than)\s+({_MONTHS})\.?\s+(\d{{4}})\b", re.I)
+
+
+def _operative_clauses(text: str) -> list[str]:
+    text = _clean(text)
+    for pat, repl in _ABBREV:
+        text = pat.sub(repl, text)
+    prev = None
+    while prev != text:  # nested brackets
+        prev, text = text, re.sub(r"\([^()]*\)", " ", text)
+    out: list[str] = []
+    # no split at ":" so "For example: ..." and "as follows: if ..." stay whole
+    for sent in re.split(r"(?<=[.;])\s+|\n+", text):
+        if not sent.strip():
+            continue
+        if _FALLBACK_START.search(sent) and _FALLBACK_CUE.search(sent):
+            continue
+        # a comma before a digit belongs to a date or number ("December 1, 2026", "5,000")
+        kept = [c for c in re.split(r";|,(?!\s*\d)", sent) if c.strip() and not _EXAMPLE.search(c)]
+        if kept:
+            out.append(", ".join(kept))
+    return out
+
+
+def _month_years(text: str) -> list[str]:
+    """Month-year deadlines as 'YYYY-MM' tokens ("by December 2027" -> 2027-12)."""
+    return [f"{int(y):04d}-{_MONTH_NUM[m.lower()]:02d}" for m, y in _MONTH_YEAR.findall(text)]
 
 
 def _threshold_numbers(sentence: str) -> list[str]:
@@ -315,43 +387,39 @@ def _threshold_numbers(sentence: str) -> list[str]:
         for m in pat.finditer(sentence):
             date_spans.update(range(m.start(), m.end()))
     out: list[str] = []
-    for m in _NUMBER.finditer(sentence):
+    for m in _ANYNUM.finditer(sentence):
         if any(i in date_spans for i in range(m.start(), m.end())):
             continue
-        tok = m.group(0).strip()
+        tok = _signed(sentence, m)
         if _YEAR.match(tok) or _num_value(tok) is None:
             continue
         before, after = sentence[max(0, m.start() - 40) : m.start()], sentence[m.end() : m.end() + 40]
         if _COMPARATOR_BEFORE.search(before) or _COMPARATOR_AFTER.match(after):
             out.append(tok)
     for a, b in _BETWEEN.findall(sentence):
-        out += [a.rstrip(".,"), b.rstrip(".,")]
-    out += [m.group(1) for m in _SMALL_THRESHOLD.finditer(sentence)]
+        out += [x.rstrip(".,") for x in (a, b) if not _YEAR.match(x.rstrip(".,"))]
+    out += _YEAR_DEADLINE.findall(sentence)
     return out
 
 
 def _title_numbers(title: str) -> list[str]:
-    t = _clean(title)
-    spans: set[int] = set()
-    for pat in _DATE_PATTERNS:
-        for m in pat.finditer(t):
-            spans.update(range(m.start(), m.end()))
-    out = []
-    for m in _NUMBER.finditer(t):
-        tok = m.group(0).strip()
-        if any(i in spans for i in range(m.start(), m.end())) or _YEAR.match(tok):
-            continue
-        out.append(tok)
-    return out
+    """Title numbers count only next to a comparison, like the criteria (inspection r3:
+    names such as "10-year", "S&P 500", "COVID-19" are not conditions)."""
+    return _threshold_numbers(_clean(title))
 
 
 def criteria_must_tokens(criteria_text: str, title: str = "") -> tuple[set[date], list[str]]:
-    """Dates and threshold numbers of the operative resolution condition (see notes above)."""
+    """Dates and threshold numbers of the operative resolution condition (see notes above).
+    Month-year deadlines come back in the number list as 'YYYY-MM' strings."""
     dates: set[date] = set(_dates_in(_clean(title)))
     nums: list[str] = _title_numbers(title)
-    for s in _operative_sentences(criteria_text):
+    month_years: list[str] = _month_years(_clean(title))
+    for s in _operative_clauses(criteria_text):
         dates |= _dates_in(s)
         nums += _threshold_numbers(s)
+        month_years += _month_years(s)
+    month_years = [my for my in dict.fromkeys(month_years)
+                   if not any(f"{d.year:04d}-{d.month:02d}" == my for d in dates)]
     seen: set[float] = set()
     out: list[str] = []
     for n in nums:
@@ -360,7 +428,7 @@ def criteria_must_tokens(criteria_text: str, title: str = "") -> tuple[set[date]
             continue
         seen.add(v)
         out.append(n)
-    return dates, out
+    return dates, out + month_years
 
 
 def g_noloss(rationale: str, criteria_text: str, title: str = "") -> GateFinding:
@@ -370,14 +438,21 @@ def g_noloss(rationale: str, criteria_text: str, title: str = "") -> GateFinding
     # final-answer lines (Probability / Percentile) do not count as addressing a condition
     rationale = _clean(_ANSWER_LINE.sub(" ", rationale))
     r_dates = _dates_in(rationale)
-    r_vals = {v for v in (_num_value(t) for t in _NUMBER.findall(rationale)) if v is not None}
-    r_vals |= {float(t) for t in re.findall(r"(?<![\w.])\d(?![\w.])", rationale)}
+    r_vals = {v for v in (_num_value(_signed(rationale, m)) for m in _ANYNUM.finditer(rationale)) if v is not None}
     r_years = {d.year for d in r_dates}
+    r_months = {f"{d.year:04d}-{d.month:02d}" for d in r_dates}
+    r_months |= {f"{int(y):04d}-{_MONTH_NUM[m.lower()]:02d}"
+                 for m, y in re.findall(rf"\b({_MONTHS})\.?\s+(\d{{4}})\b", rationale, re.I)}
+    r_months |= set(re.findall(r"\b(\d{4}-\d{2})\b", rationale))
     missing: list[str] = []
     for d in sorted(dates):
         if d not in r_dates:
             missing.append(d.isoformat())
     for n in nums:
+        if re.fullmatch(r"\d{4}-\d{2}", n):  # month-year deadline
+            if n not in r_months:
+                missing.append(n)
+            continue
         v = _num_value(n)
         if v is None:
             continue

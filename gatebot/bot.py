@@ -43,6 +43,7 @@ from forecasting_tools import (
 
 from . import fallback
 from .gate import (
+    GATE_RULES_VERSION,
     GateResult,
     g_range_binary,
     g_range_mc,
@@ -255,7 +256,7 @@ STRUCTURE = clean_indents(
 
     EVIDENCE:
     - "<a sentence or headline copied word-for-word from the research or question text>" [source]
-    (2 to 6 quotes, at least one from the research. Copy exactly, one quote per line; do not paraphrase inside the quotation marks.)
+    (2 to 6 quotes. Use the research when it has anything relevant; if it does not, quote the question text and say so. Copy exactly, one quote per line; do not paraphrase inside the quotation marks.)
 
     BASE RATE: <reference class> -> <number, e.g. '3 of 20 similar cases (15%)'>
 
@@ -407,7 +408,7 @@ class GateBot(ForecastBot):
         llm = self.get_llm("default", "llm")
         text = await call_llm(llm, prompt)
         value, rng = await parse_and_range(text)
-        g1 = run_gate(text, research, _criteria_text(q), rng, _question_block(q), q.question_text or "")
+        g1 = run_gate(text, research, _criteria_text(q), rng, _question_block(q), (q.question_text or "") + _group_label(q))
         final_text, final_value, g_final, retry_ok = text, value, g1, False
         retry_note = ""
 
@@ -427,7 +428,7 @@ class GateBot(ForecastBot):
             )
             text2 = await call_llm(llm, retry_prompt)
             value2, rng2 = await parse_and_range(text2)
-            g2 = run_gate(text2, research, _criteria_text(q), rng2, _question_block(q), q.question_text or "")
+            g2 = run_gate(text2, research, _criteria_text(q), rng2, _question_block(q), (q.question_text or "") + _group_label(q))
             if value2 is not None:
                 final_text, final_value, g_final = text2, value2, g2
                 retry_ok = g2.ok
@@ -465,6 +466,7 @@ class GateBot(ForecastBot):
         else:
             status = f"shadow only, not acted on: {g1.summary()}"
         note = f"\n\nREVIEW GATE ({'enforced' if self.gate_enabled else 'shadow'}): {status}"
+        note += f"\nevidence quotes: {g_final.evidence_note()}"
         if not g1.ok and self.gate_enabled and final_text is not text:
             # the rejected first draft stays visible: its gate result and its final answer lines
             tail = [ln for ln in text.strip().splitlines() if ln.strip()][-6:]
@@ -716,10 +718,12 @@ class GateBot(ForecastBot):
         n = len(log.samples)
         lines = [
             "# REVIEW GATE",
+            f"Gate rules version: {GATE_RULES_VERSION}",
             f"Mode: {'enforced' if self.gate_enabled else 'shadow only (this bot records the gate but ignores it)'}",
             "Checks (string and number tests, no model judge): G-NOFAB every quoted sentence appears verbatim "
-            "in the retrieved research or question text, and at least one comes from the research; G-NOLOSS "
-            "every date and numeric threshold in the resolution criteria is mentioned; G-BASE a base rate with a "
+            "in the retrieved research or question text; G-NOLOSS the operative resolution condition (dates and "
+            "numbers in the title, deadlines, comparison thresholds; worked examples, unit conversions, fallback "
+            "rules and fine print are not required) is mentioned; G-BASE a base rate with a "
             "number; G-RANGE probability and distribution rules; G-EMPTY no template placeholders. These checks do "
             "not verify the research itself against the outside world.",
             f"Samples: {n}; passed first try {sum(s.passed_first for s in log.samples)}; "
