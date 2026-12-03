@@ -140,8 +140,11 @@ def llm_config(force: str | None = None, default_model_override: str | None = No
         kw: dict = dict(model=model, timeout=timeout, allowed_tries=3, **extra)
         if model.startswith("anthropic/"):
             # Claude 5.5 models reject non-default sampling parameters (400); thinking is
-            # adaptive by default and its tokens count toward max_tokens
-            kw["max_tokens"] = 16000
+            # adaptive by default and its tokens count toward max_tokens. Inspection r5:
+            # room for long thinking (an answer cut off after thinking would leave only
+            # the thinking text) and a longer per-call timeout.
+            kw["max_tokens"] = 32000
+            kw["timeout"] = max(timeout, 420)
         else:
             kw["temperature"] = temperature
         return GeneralLlm(**kw)
@@ -159,7 +162,17 @@ def llm_config(force: str | None = None, default_model_override: str | None = No
     }
 
 
-_CREDIT_PATTERNS = ("credit balance", "billing", "spend limit", "spending limit", "usage limit", "insufficient credit")
+# Exact Anthropic phrases (docs checked 2026-12-03, inspection r5): balance used up, the
+# user's own spend limit, the tier's monthly cap. Generic words such as "billing" are not
+# used: Gemini's free-tier 429 says "check your plan and billing details", and an
+# empty-answer error quotes the prompt, which can contain any word.
+_CREDIT_PATTERNS = (
+    "credit balance is too low",
+    "reached your specified api usage limits",
+    "reached your specified workspace api usage limits",
+    "reached your api usage limits",
+    "enforced_spend_limit_reached",
+)
 CREDIT_EXHAUSTED = False  # set once per process; every bot then switches to the free model
 
 
@@ -183,6 +196,8 @@ def research_sources() -> list[str]:
         # Gemini free tier rejects Google Search grounding (429, diagnosed 2026-11-29),
         # and ungrounded model notes must not become quotable "evidence".
         grounded = bool(os.getenv("OPENROUTER_API_KEY")) or (os.getenv("RESEARCH_GROUNDED") or "").lower() == "true"
+        if CREDIT_EXHAUSTED:
+            grounded = False  # the free fallback model has no search grounding (r5)
         out = ["asknews"] if has_asknews else []
         out.append("gnews")
         if grounded:
@@ -396,27 +411,36 @@ class GateBot(ForecastBot):
     # picked up automatically.
 
     def get_llm(self, purpose="default", guarantee_type=None):
-        if CREDIT_EXHAUSTED and not getattr(self, "_on_free", False):
-            self.switch_to_free()
+        if CREDIT_EXHAUSTED and not getattr(self, "_on_free", False) and not getattr(self, "_no_free", False):
+            self._no_free = not self.switch_to_free()
         return super().get_llm(purpose, guarantee_type)
 
-    def switch_to_free(self) -> None:
-        self._on_free = True
+    def switch_to_free(self) -> bool:
+        """True when the bot now runs on the free model. Without a Gemini key there is
+        nothing to switch to: the bot stays as it is and the caller re-raises."""
+        if getattr(self, "_on_free", False):
+            return True
         if not os.getenv("GEMINI_API_KEY"):
-            logger.error("paid model unavailable and no GEMINI_API_KEY for the free fallback")
-            return
+            logger.error("paid balance used up and no GEMINI_API_KEY for the free fallback")
+            return False
+        self._on_free = True
         self._llms.update(llm_config(force="gemini"))
         logger.warning(f"[{self.bot_label}] paid balance used up: switched to the free model {FREE_MODEL}")
+        return True
 
     async def ask(self, purpose: str, prompt: str) -> str:
         llm = self.get_llm(purpose, "llm")
         try:
             return await call_llm(llm, prompt)
         except Exception as e:
-            if getattr(self, "_on_free", False) or not is_credit_error(e):
+            # decide on the model that failed, not on the bot's state: samples run in
+            # parallel, so a sibling may already have switched the bot (Gemini, r5)
+            paid = str(getattr(llm, "model", "")).startswith(("anthropic/", "openrouter/"))
+            if not paid or not is_credit_error(e):
                 raise
             mark_credit_exhausted()
-            self.switch_to_free()
+            if not self.switch_to_free():
+                raise
             return await call_llm(self.get_llm(purpose, "llm"), prompt)
 
     # ------------------------------------------------------------ research

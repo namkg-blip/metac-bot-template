@@ -61,6 +61,7 @@ from forecasting_tools import (  # noqa: E402
     NumericQuestion,
 )
 
+import gatebot.bot as botmod  # noqa: E402
 from gatebot.bot import ANTHROPIC_ACX_MODEL, GateBot, llm_config, provider  # noqa: E402
 from gatebot.ledger import LEDGER_PATH, append_rows  # noqa: E402
 
@@ -77,7 +78,8 @@ MAX_ATTEMPTS = 3
 QUESTION_TIMEOUT_MINUTES = float(os.getenv("QUESTION_TIMEOUT_MINUTES") or "15")
 PRIMARY_BOT_NAME = os.getenv("PRIMARY_BOT_NAME") or "WaypointRefiner-gatebot"
 SECONDARY_BOT_NAME = os.getenv("SECONDARY_BOT_NAME") or "WaypointRefiner-gatebot-v2"
-SELECTION_PROBLEMS: list[str] = []  # fail-closed skips on prize tournaments make the run exit non-zero
+SELECTION_PROBLEMS: list[str] = []
+SERIES_TIDS: set[str] = set()  # Market Pulse / ACX tournament ids of this run  # fail-closed skips on prize tournaments make the run exit non-zero
 SUPPORTED = (BinaryQuestion, MultipleChoiceQuestion, NumericQuestion, DateQuestion)
 TEST_LEDGER = Path("data/test_runs.csv")
 
@@ -138,7 +140,7 @@ class SeriesRule:
     primary_only: bool = True
     window_hours: float = 0.0
     optional: bool = True  # page may not exist yet
-    model: str | None = None  # main forecasting model for this tournament (ACX: Sonnet 5.5)
+    model: str | None = None  # main forecasting model for this tournament (ACX: Fable 5.2)
 
     def scoring_moment(self, q) -> datetime | None:
         return spot_scoring_time(q) or q.close_time
@@ -204,7 +206,12 @@ def series_for(mode: str, now: datetime) -> dict[str, SeriesRule]:
     if ACX_TOURNAMENT_ID:
         # 2026-12-03 user decision: ACX (the largest prize, against strong humans) on
         # Fable 5.2 when the Anthropic key is in use; everything else on Opus 5.5
+        # ACX_MODEL repository variable: a model id to override, "default" to use the
+        # normal model (e.g. to save the balance); empty keeps the decision above
+        acx_env = (os.getenv("ACX_MODEL") or "").strip()
         acx_model = ANTHROPIC_ACX_MODEL if provider() == "anthropic" else None
+        if acx_env:
+            acx_model = None if acx_env.lower() == "default" else acx_env
         out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS, model=acx_model)
     return out
 
@@ -458,6 +465,11 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
     started = time.monotonic()
     for when, tid, q, bots in jobs:
         deadline = when if when != datetime.max.replace(tzinfo=timezone.utc) else None
+        if botmod.CREDIT_EXHAUSTED and tid in SERIES_TIDS:
+            # inspection r5: Market Pulse / ACX are scored once against humans; a forecast
+            # from the free model cannot be revised later, so wait for the next balance
+            logger.warning(f"{q.page_url}: paid balance used up; {tid} question left for a later run")
+            continue
         if time.monotonic() - started > RUN_BUDGET_MINUTES * 60:
             logger.warning("run budget used up; remaining questions wait for the next run")
             break
@@ -514,13 +526,14 @@ def main() -> None:
     by_question: dict[tuple[str, int], list] = {}
     # series tournaments first, so their question ids are known before the plain path
     plan: list[tuple[str, SeriesRule | None]] = list(series_for(args.mode, datetime.now(timezone.utc)).items())
+    SERIES_TIDS.update(t for t, _ in plan)
     plan += [(t, None) for t in tournaments_for(args.mode)]
     series_ids: set[str] = set()
     series_taken = 0
     model_bots: dict[str, GateBot] = {}
 
     def bot_for(bot: GateBot, rule: SeriesRule | None) -> GateBot:
-        """Same account and gate, different main model (ACX on Sonnet)."""
+        """Same account and gate, different main model (ACX on Fable 5.2)."""
         if rule is None or not rule.model:
             return bot
         if rule.model not in model_bots:
@@ -580,6 +593,9 @@ def main() -> None:
 
     ok, failed = asyncio.run(run_all(jobs, publish_on, ledger_path))
     print(f"\nRun summary: {ok} forecast(s) {'published' if publish_on else 'produced'}, {failed} failed.")
+    if botmod.CREDIT_EXHAUSTED:
+        # inspection r5: the switch must not be silent; a red run is the alarm
+        SELECTION_PROBLEMS.append("paid model balance used up: ran on the free model, Market Pulse/ACX skipped")
     for p_ in SELECTION_PROBLEMS:
         logger.error(f"selection problem: {p_}")
     if failed or SELECTION_PROBLEMS:

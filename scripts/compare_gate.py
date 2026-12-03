@@ -129,8 +129,14 @@ def main() -> int:
         by_q.setdefault((r["post_id"], r.get("question_id", "")), {})[r["bot"]] = r
 
     out_rows = []
+    mixed_model_pairs = 0
     for (pid, qid), bots in sorted(by_q.items(), key=lambda kv: (int(kv[0][0]), kv[0][1])):
         if not {"gated", "ungated"} <= set(bots):
+            continue
+        if bots["gated"].get("models") != bots["ungated"].get("models"):
+            # inspection r5: a pair forecast on different models (e.g. one bot switched to
+            # the free model mid-run) does not measure the gate; counted, not compared
+            mixed_model_pairs += 1
             continue
         g, u = get_post(pid, t1), get_post(pid, t2)
         qg, qu = find_question(g, qid), find_question(u, qid)
@@ -202,6 +208,7 @@ def main() -> int:
         block("spot peer score (asymmetric, for reference)", [(float(r["gated_spot_peer"]), float(r["ungated_spot_peer"])) for r in subset if r["gated_spot_peer"] not in ("", None) and r["ungated_spot_peer"] not in ("", None)])
         block("local log score (binary/MC)", [(float(r["gated_local_log"]), float(r["ungated_local_log"])) for r in subset if r["gated_local_log"] != "" and r["ungated_local_log"] != ""])
         lines.append("")
+    lines.append(f"Pairs left out because the two bots used different models: {mixed_model_pairs}")
     lines.append("Positive mean = the gate helped. A CI that crosses 0 means no clear difference yet.")
     SUMMARY.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))

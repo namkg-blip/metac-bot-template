@@ -31,7 +31,7 @@ def test_anthropic_config_opus_without_temperature(monkeypatch):
     d = cfg["default"]
     assert d.model == "anthropic/claude-opus-5-5"
     assert d.litellm_kwargs.get("temperature") is None  # Claude 5.5 rejects sampling params
-    assert d.litellm_kwargs.get("max_tokens") == 16000
+    assert d.litellm_kwargs.get("max_tokens") == 32000
     assert botmod.llm_config(default_model_override="anthropic/claude-fable-5-2")["default"].model == "anthropic/claude-fable-5-2"
     assert botmod.llm_config(force="gemini")["default"].model == botmod.FREE_MODEL
 
@@ -92,3 +92,55 @@ def test_other_errors_are_not_swallowed(monkeypatch):
     except RuntimeError:
         pass
     assert not botmod.CREDIT_EXHAUSTED
+
+
+def test_no_free_key_means_no_retry_on_the_paid_model(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(botmod, "CREDIT_EXHAUSTED", False)
+    bot = botmod.GateBot(gate_enabled=True, bot_label="gated", publish_reports_to_metaculus=False)
+    calls = []
+
+    async def broke(llm, prompt):
+        calls.append(llm.model)
+        raise Exception("Your credit balance is too low to access the Anthropic API")
+
+    monkeypatch.setattr(botmod, "call_llm", broke)
+    try:
+        asyncio.run(bot.ask("default", "q"))
+        raise AssertionError("should have raised")
+    except Exception as e:
+        assert "credit balance" in str(e)
+    assert calls == ["anthropic/claude-opus-5-5"]  # one call, no second paid attempt
+    monkeypatch.setattr(botmod, "CREDIT_EXHAUSTED", False)
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-test")
+
+
+def test_parallel_samples_all_switch_to_free(monkeypatch):
+    # Gemini r5: three samples run at once; the 2nd and 3rd must not fail just because
+    # the 1st already switched the bot
+    _clear(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.setattr(botmod, "CREDIT_EXHAUSTED", False)
+    bot = botmod.GateBot(gate_enabled=True, bot_label="gated", publish_reports_to_metaculus=False)
+
+    async def fake_call(llm, prompt):
+        if llm.model.startswith("anthropic/"):
+            await asyncio.sleep(0.01)
+            raise Exception("Your credit balance is too low to access the Anthropic API")
+        return "ok"
+
+    monkeypatch.setattr(botmod, "call_llm", fake_call)
+
+    async def three():
+        return await asyncio.gather(*(bot.ask("default", "q") for _ in range(3)))
+
+    assert asyncio.run(three()) == ["ok", "ok", "ok"]
+    monkeypatch.setattr(botmod, "CREDIT_EXHAUSTED", False)
+
+
+def test_credit_patterns_ignore_generic_billing_words():
+    assert not botmod.is_credit_error(Exception("You exceeded your current quota, please check your plan and billing details"))
+    assert not botmod.is_credit_error(RuntimeError("LLM answer is an empty string. Prompt: Will the spending limit bill pass?"))
+    assert botmod.is_credit_error(Exception("You have reached your specified API usage limits. You will regain access on ..."))
