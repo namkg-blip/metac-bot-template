@@ -2,11 +2,15 @@ name: Diagnose LLM quota
 
 on:
   workflow_dispatch:
+    inputs:
+      models:
+        description: "comma-separated litellm model ids (empty = Haiku, Sonnet, Opus, Fable 5.5/5.2 and Gemini free)"
+        default: ""
 
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,4 +25,5 @@ jobs:
         run: uv run python scripts/diag_llm.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_TOKEN }}
-          DIAG_MODELS: ${{ vars.DIAG_MODELS }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DIAG_MODELS: ${{ github.event.inputs.models }}

@@ -203,7 +203,7 @@ def series_for(mode: str, now: datetime) -> dict[str, SeriesRule]:
         SELECTION_PROBLEMS.append(f"Market Pulse setting: {e}")
     if ACX_TOURNAMENT_ID:
         # 2026-12-03 user decision: ACX (the largest prize, against strong humans) on
-        # Sonnet 5.5 when the Anthropic key is in use; everything else stays on Haiku 5.5
+        # Fable 5.2 when the Anthropic key is in use; everything else on Opus 5.5
         acx_model = ANTHROPIC_ACX_MODEL if provider() == "anthropic" else None
         out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS, model=acx_model)
     return out

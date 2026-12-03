@@ -97,9 +97,10 @@ async def call_llm(llm: GeneralLlm, prompt: str) -> str:
 
 
 FREE_MODEL = "gemini/gemini-3.5-flash-lite"
-ANTHROPIC_DEFAULT_MODEL = "anthropic/claude-haiku-5-5"
-# 2026-12-03 user decision: Haiku 5.5 everywhere, Sonnet 5.5 only for the ACX contest
-ANTHROPIC_ACX_MODEL = "anthropic/claude-sonnet-5-5"
+# 2026-12-03 user decision, revised the same day once the Ultra plan's monthly API credits
+# ($200, expiring each cycle) were found: Opus 5.5 by default, Fable 5.2 for the ACX contest
+ANTHROPIC_DEFAULT_MODEL = "anthropic/claude-opus-5-5"
+ANTHROPIC_ACX_MODEL = "anthropic/claude-fable-5-2"
 
 
 def provider() -> str:

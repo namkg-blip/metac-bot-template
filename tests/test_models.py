@@ -1,4 +1,4 @@
-"""Model selection (2026-12-03): Anthropic key -> Haiku 5.5, ACX -> Sonnet 5.5,
+"""Model selection (2026-12-03): Anthropic key -> Opus 5.5, ACX -> Fable 5.2,
 free Gemini fallback when the paid balance runs out."""
 
 import asyncio
@@ -24,15 +24,15 @@ def test_provider_order(monkeypatch):
     assert botmod.provider() == "openrouter"
 
 
-def test_anthropic_config_haiku_without_temperature(monkeypatch):
+def test_anthropic_config_opus_without_temperature(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     cfg = botmod.llm_config()
     d = cfg["default"]
-    assert d.model == "anthropic/claude-haiku-5-5"
+    assert d.model == "anthropic/claude-opus-5-5"
     assert d.litellm_kwargs.get("temperature") is None  # Claude 5.5 rejects sampling params
     assert d.litellm_kwargs.get("max_tokens") == 16000
-    assert botmod.llm_config(default_model_override="anthropic/claude-sonnet-5-5")["default"].model == "anthropic/claude-sonnet-5-5"
+    assert botmod.llm_config(default_model_override="anthropic/claude-fable-5-2")["default"].model == "anthropic/claude-fable-5-2"
     assert botmod.llm_config(force="gemini")["default"].model == botmod.FREE_MODEL
 
 
@@ -41,7 +41,7 @@ def test_credit_error_detection():
     assert not botmod.is_credit_error(Exception("rate limit exceeded, retry later"))
 
 
-def test_acx_uses_sonnet_only_with_anthropic_key(monkeypatch):
+def test_acx_uses_fable_only_with_anthropic_key(monkeypatch):
     from datetime import datetime, timezone
 
     _clear(monkeypatch)
@@ -49,7 +49,7 @@ def test_acx_uses_sonnet_only_with_anthropic_key(monkeypatch):
     assert main.series_for("tournament", now)["ACX2027"].model is None
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     rules = main.series_for("tournament", now)
-    assert rules["ACX2027"].model == "anthropic/claude-sonnet-5-5"
+    assert rules["ACX2027"].model == "anthropic/claude-fable-5-2"
     assert all(r.model is None for t, r in rules.items() if t.startswith("market-pulse"))
 
 
@@ -68,7 +68,7 @@ def test_ask_switches_to_free_model_when_balance_is_gone(monkeypatch):
 
     monkeypatch.setattr(botmod, "call_llm", fake_call)
     assert asyncio.run(bot.ask("default", "q")) == "ok"
-    assert seen == ["anthropic/claude-haiku-5-5", botmod.FREE_MODEL]
+    assert seen == ["anthropic/claude-opus-5-5", botmod.FREE_MODEL]
     assert botmod.CREDIT_EXHAUSTED
     # a second bot in the same run starts directly on the free model
     other = botmod.GateBot(gate_enabled=False, bot_label="ungated", publish_reports_to_metaculus=False)
