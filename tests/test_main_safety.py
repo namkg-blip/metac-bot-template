@@ -163,3 +163,66 @@ def test_bold_answer_lines_parse():
 
     assert parse_binary("**Probability:** 35%") == 0.35
     assert parse_binary("**Probability**: 35%") == 0.35
+
+
+# ---- other series (Market Pulse, ACX), 2026-12-03
+
+def test_market_pulse_ids_follow_quarter_and_floor():
+    from datetime import datetime, timezone
+
+    assert main.market_pulse_ids(datetime(2026, 12, 3, tzinfo=timezone.utc)) == ["market-pulse-27q1"]
+    assert main.market_pulse_ids(datetime(2027, 2, 1, tzinfo=timezone.utc)) == ["market-pulse-27q1", "market-pulse-27q2"]
+
+
+def test_series_only_in_tournament_mode_and_acx_needs_snapshot(monkeypatch):
+    from datetime import datetime, timezone
+
+    now = datetime(2027, 1, 10, tzinfo=timezone.utc)
+    assert main.series_for("minibench", now) == {}
+    monkeypatch.setattr(main, "ACX_TOURNAMENT_ID", "ACX2027")
+    monkeypatch.setattr(main, "ACX_SNAPSHOT_UTC", "")
+    assert "ACX2027" not in main.series_for("tournament", now)
+    monkeypatch.setattr(main, "ACX_SNAPSHOT_UTC", "2027-01-17T07:59:00Z")
+    rule = main.series_for("tournament", now)["ACX2027"]
+    assert rule.primary_only and rule.snapshot.isoformat().startswith("2027-01-17")
+    assert "ACX2027" not in main.series_for("tournament", datetime(2027, 1, 18, tzinfo=timezone.utc))
+
+
+def test_window_selects_only_near_scoring_moment():
+    rule = main.SeriesRule(window_hours=48)
+    soon, later = _q(11, minutes_left=60 * 24), _q(12, minutes_left=60 * 24 * 5)
+    got = main.pick_questions(ListClient([soon, later]), "market-pulse-27q1", "gated", False, (set(), {}), rule)
+    assert [q.id_of_question for q in got] == [11]
+
+
+def test_acx_window_uses_snapshot_not_close():
+    from datetime import datetime, timedelta, timezone
+
+    snap = datetime.now(timezone.utc) + timedelta(hours=30)
+    rule = main.SeriesRule(window_hours=72, snapshot=snap)
+    year_long = _q(13, minutes_left=60 * 24 * 300)
+    got = main.pick_questions(ListClient([year_long]), "ACX2027", "gated", False, (set(), {}), rule)
+    assert [q.id_of_question for q in got] == [13]
+
+
+def test_already_forecast_still_skipped_in_series():
+    rule = main.SeriesRule(window_hours=48)
+    done = _q(14, minutes_left=60, history=[{"x": 1}])
+    assert main.pick_questions(ListClient([done]), "market-pulse-27q1", "gated", False, (set(), {}), rule) == []
+
+
+def test_missing_tournament_page_is_skipped_quietly():
+    import requests
+
+    class Missing:
+        def get_all_open_questions_from_tournament(self, tid):
+            r = requests.Response()
+            r.status_code = 404
+            raise requests.exceptions.HTTPError("404 Client Error", response=r)
+
+    assert main.pick_questions(Missing(), "market-pulse-27q1", "gated", False, (set(), {}), main.SeriesRule()) == []
+    try:
+        main.pick_questions(Missing(), "minibench", "gated", False, (set(), {}))
+        raise AssertionError("a missing MiniBench page must not be silent")
+    except requests.exceptions.HTTPError:
+        pass

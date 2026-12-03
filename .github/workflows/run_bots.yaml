@@ -51,6 +51,9 @@ jobs:
           LLM_RPM: ${{ vars.LLM_RPM || '8' }}
           SAMPLES_PER_QUESTION: ${{ vars.SAMPLES_PER_QUESTION || '3' }}
           DISABLE_NOGATE_BOT: ${{ vars.DISABLE_NOGATE_BOT }}
+          MARKET_PULSE_FROM: ${{ vars.MARKET_PULSE_FROM }}
+          ACX_TOURNAMENT_ID: ${{ vars.ACX_TOURNAMENT_ID }}
+          ACX_SNAPSHOT_UTC: ${{ vars.ACX_SNAPSHOT_UTC }}
       - name: Commit ledger
         if: always()
         run: |

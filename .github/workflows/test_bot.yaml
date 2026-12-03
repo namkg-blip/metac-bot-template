@@ -6,6 +6,12 @@ on:
       dry_run:
         description: "true = do not publish (only print forecasts)"
         default: "false"
+      list_series:
+        description: "true = only list what the scheduled run would forecast in MiniBench, Market Pulse and ACX (no model calls, nothing posted)"
+        default: "false"
+      market_pulse_from:
+        description: "Market Pulse quarter to start from for the list (e.g. 26q4 to check the current quarter)"
+        default: "27q1"
       list_minibench:
         description: "true = only list the MiniBench questions that would be forecast (no model calls, nothing posted)"
         default: "false"
@@ -33,7 +39,9 @@ jobs:
         run: uv run python -m pytest -q -p no:asyncio tests
       - name: Run bots on bot-testing-area
         run: |
-          if [ "$LIST_MINIBENCH" = "true" ]; then
+          if [ "$LIST_SERIES" = "true" ]; then
+            uv run python main.py --mode tournament --list-only
+          elif [ "$LIST_MINIBENCH" = "true" ]; then
             uv run python main.py --mode minibench --list-only
           elif [ "$DRY_RUN" = "true" ]; then
             uv run python main.py --mode test_questions --dry-run
@@ -43,6 +51,11 @@ jobs:
         env:
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           LIST_MINIBENCH: ${{ github.event.inputs.list_minibench }}
+          LIST_SERIES: ${{ github.event.inputs.list_series }}
+          MARKET_PULSE_FROM: ${{ github.event.inputs.market_pulse_from }}
+          MARKET_PULSE_WINDOW_HOURS: ${{ github.event.inputs.list_series == 'true' && '2400' || '48' }}
+          ACX_TOURNAMENT_ID: ${{ vars.ACX_TOURNAMENT_ID }}
+          ACX_SNAPSHOT_UTC: ${{ vars.ACX_SNAPSHOT_UTC }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE || secrets.METACULUS_TOKEN2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_TOKEN }}

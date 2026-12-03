@@ -113,6 +113,8 @@ data/compare_summary.md 비교 요약
 | 예측 확인 | Metaculus > Settings > My Forecasting Bots > Switch to Bot Account > My Predictions |
 | 원장 확인 | 포크의 `data/forecasts.csv` (ERROR 로 시작하는 `final_prediction` 은 실패) |
 | 켜기·끄기 | 저장소 변수 `BOTS_ENABLED` 가 정확히 `true` 일 때만 예약 실행. 다른 값·삭제는 모두 꺼짐 |
+| 다른 시리즈 | 예약 실행(`--mode tournament`)이 MiniBench 와 함께 Market Pulse(이번 분기와 다음 분기 ID 를 자동 계산, `MARKET_PULSE_FROM` 이전 분기는 제외, 기본 27q1)와 ACX(저장소 변수 `ACX_TOURNAMENT_ID`, `ACX_SNAPSHOT_UTC` 둘 다 있을 때만)를 본다. 주 봇만, 점수 시점 전 창(`MARKET_PULSE_WINDOW_HOURS` 48, `ACX_WINDOW_HOURS` 72) 안에서 문항당 1회. 대회 페이지가 아직 없으면(404) 조용히 건너뜀. ACX 가 개막하면 대회 ID 와 기준 시각을 변수로 넣는다(관리 세션 알림) |
+| 다른 시리즈 목록 확인 | Actions > "Test Bot" > Run workflow 에서 `list_series=true`(`market_pulse_from=26q4` 로 하면 지금 분기도 봄). 모델 호출·게시 없음 |
 | 비교 봇만 끄기 | 저장소 변수 `DISABLE_NOGATE_BOT=true` |
 | 시즌 대회 켜기 | `ENABLE_SEASONAL=true`, 봄 시즌 ID 발표 후 `SEASONAL_TOURNAMENT_ID` 지정 |
 | Secret 이름 | 게이트 봇 `METACULUS_TOKEN`, 비교 봇 `METACULUS_TOKEN_NOGATE` 또는 `METACULUS_TOKEN2`, LLM `GEMINI_API_KEY` 또는 `GEMINI_TOKEN`(2026-11-29 사용자가 넣은 이름이 뒤쪽). 두 이름이 다 있으면 앞쪽이 우선 |

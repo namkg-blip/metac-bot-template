@@ -41,6 +41,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -106,6 +107,76 @@ def tournaments_for(mode: str) -> list[str]:
     return ids
 
 
+# ------------------------------------------------------------------ other series (2026-12-03)
+# Market Pulse (quarterly, $7.5k) and the ACX x Metaculus contest (yearly, $10k) are not
+# bot-only: humans compete too, updating is allowed, and both use spot scoring (only the
+# forecast standing at the question's close, or at the contest snapshot, counts).
+# Decisions (OTHER-SERIES-2026-12-03.md, user 2026-12-03 "둘 다 참가"):
+#   - only the primary bot enters ("you can only enter the competition once" in Market
+#     Pulse); the gate comparison stays in MiniBench;
+#   - one forecast per question, made inside a window before the scoring moment, so the
+#     forecast uses the latest news and the free quota is spent once;
+#   - Market Pulse 26Q4 is skipped (MARKET_PULSE_FROM = 27q1);
+#   - a tournament page that does not exist yet (404) is skipped quietly.
+
+MARKET_PULSE_FROM = os.getenv("MARKET_PULSE_FROM") or "27q1"
+MARKET_PULSE_WINDOW_HOURS = float(os.getenv("MARKET_PULSE_WINDOW_HOURS") or "48")
+ACX_TOURNAMENT_ID = os.getenv("ACX_TOURNAMENT_ID") or ""
+ACX_SNAPSHOT_UTC = os.getenv("ACX_SNAPSHOT_UTC") or ""
+ACX_WINDOW_HOURS = float(os.getenv("ACX_WINDOW_HOURS") or "72")
+
+
+@dataclass(frozen=True)
+class SeriesRule:
+    """Selection rule for a tournament that is not bot-only."""
+
+    primary_only: bool = True
+    window_hours: float = 0.0
+    snapshot: datetime | None = None  # None: the question's own close time is the scoring moment
+    optional: bool = True  # page may not exist yet
+
+    def scoring_moment(self, q) -> datetime | None:
+        return self.snapshot or q.close_time
+
+
+def _quarter_tag(year: int, quarter: int) -> str:
+    return f"{year % 100:02d}q{quarter}"
+
+
+def _tag_key(tag: str) -> tuple[int, int]:
+    yy, qq = tag.lower().split("q")
+    return int(yy), int(qq)
+
+
+def market_pulse_ids(now: datetime) -> list[str]:
+    """This quarter's and next quarter's Market Pulse slugs, from MARKET_PULSE_FROM on."""
+    q = (now.month - 1) // 3 + 1
+    tags = [_quarter_tag(now.year, q), _quarter_tag(now.year + (q == 4), 1 if q == 4 else q + 1)]
+    floor = _tag_key(MARKET_PULSE_FROM)
+    return [f"market-pulse-{t}" for t in tags if _tag_key(t) >= floor]
+
+
+def _parse_utc(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        d = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise SystemExit(f"ACX_SNAPSHOT_UTC is not an ISO time: {value!r}")
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def series_for(mode: str, now: datetime) -> dict[str, SeriesRule]:
+    """Extra tournaments for the scheduled run (mode 'tournament' only)."""
+    if mode != "tournament":
+        return {}
+    out = {tid: SeriesRule(window_hours=MARKET_PULSE_WINDOW_HOURS) for tid in market_pulse_ids(now)}
+    snap = _parse_utc(ACX_SNAPSHOT_UTC)
+    if ACX_TOURNAMENT_ID and snap and now < snap:
+        out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS, snapshot=snap)
+    return out
+
+
 # ------------------------------------------------------------------ identity
 
 def me(token: str) -> dict:
@@ -163,9 +234,22 @@ def _forecast_history_readable(q) -> bool:
         return False
 
 
-def pick_questions(client: MetaculusClient, tid: str, bot_label: str, reforecast: bool, ledger) -> list:
+def _is_not_found(e: BaseException) -> bool:
+    resp = getattr(e, "response", None)
+    return getattr(resp, "status_code", None) == 404 or "404" in str(e)[:200]
+
+
+def pick_questions(
+    client: MetaculusClient, tid: str, bot_label: str, reforecast: bool, ledger, rule: SeriesRule | None = None
+) -> list:
     published, failures = ledger
-    qs = client.get_all_open_questions_from_tournament(tid)
+    try:
+        qs = client.get_all_open_questions_from_tournament(tid)
+    except Exception as e:
+        if rule is not None and rule.optional and _is_not_found(e):
+            logger.info(f"[{bot_label}] tournament {tid} not found yet; skipped")
+            return []
+        raise
     now = datetime.now(timezone.utc)
     out = []
     for q in qs:
@@ -186,6 +270,10 @@ def pick_questions(client: MetaculusClient, tid: str, bot_label: str, reforecast
         if q.close_time and q.close_time - now < timedelta(minutes=MIN_MINUTES_BEFORE_CLOSE):
             logger.warning(f"[{bot_label}] skip {q.page_url}: closes in under {MIN_MINUTES_BEFORE_CLOSE} min")
             continue
+        if rule is not None and rule.window_hours:
+            moment = rule.scoring_moment(q)
+            if moment is None or not (now < moment <= now + timedelta(hours=rule.window_hours)):
+                continue  # not yet inside the forecasting window (or already past it)
         out.append(q)
     return out
 
@@ -370,9 +458,13 @@ def main() -> None:
     verify_identities(bots)
     state = ledger_state(ledger_path)
     by_question: dict[tuple[str, int], list] = {}
+    plan: list[tuple[str, SeriesRule | None]] = [(t, None) for t in tournaments_for(args.mode)]
+    plan += list(series_for(args.mode, datetime.now(timezone.utc)).items())
     for bot in bots:
-        for tid in tournaments_for(args.mode):
-            for q in pick_questions(bot.metaculus_client, tid, bot.bot_label, reforecast, state):
+        for tid, rule in plan:
+            if rule is not None and rule.primary_only and bot.bot_label != "gated":
+                continue
+            for q in pick_questions(bot.metaculus_client, tid, bot.bot_label, reforecast, state, rule):
                 key = (str(q.id_of_question), 0)
                 entry = by_question.setdefault(key, [q.close_time or datetime.max.replace(tzinfo=timezone.utc), tid, q, []])
                 if bot not in entry[3]:  # same question in two tournaments -> still one forecast per bot
