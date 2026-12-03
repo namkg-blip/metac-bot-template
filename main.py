@@ -234,22 +234,37 @@ def _forecast_history_readable(q) -> bool:
         return False
 
 
-def _is_not_found(e: BaseException) -> bool:
-    resp = getattr(e, "response", None)
-    return getattr(resp, "status_code", None) == 404 or "404" in str(e)[:200]
+def tournament_exists(token: str, tid: str) -> bool:
+    """A tournament that does not exist yet makes the questions endpoint answer 400, not
+    404 (seen 2026-12-03 for market-pulse-27q1), so existence is checked on the project
+    endpoint first: 404 there means "not open yet"; any other error stops the run."""
+    base = (os.getenv("METACULUS_API_BASE_URL") or "https://www.metaculus.com/api").rstrip("/")
+    r = requests.get(f"{base}/projects/tournaments/{tid}/", headers={"Authorization": f"Token {token}"}, timeout=30)
+    if r.status_code == 404:
+        return False
+    r.raise_for_status()
+    return True
 
 
 def pick_questions(
-    client: MetaculusClient, tid: str, bot_label: str, reforecast: bool, ledger, rule: SeriesRule | None = None
+    client: MetaculusClient,
+    tid: str,
+    bot_label: str,
+    reforecast: bool,
+    ledger,
+    rule: SeriesRule | None = None,
+    seen_ids: set[str] | None = None,
 ) -> list:
+    """seen_ids collects every listed question id (before any filter), so the caller can
+    keep a question that also sits in a Market Pulse/ACX tournament out of the plain
+    MiniBench path, where the timing window would not apply."""
     published, failures = ledger
-    try:
-        qs = client.get_all_open_questions_from_tournament(tid)
-    except Exception as e:
-        if rule is not None and rule.optional and _is_not_found(e):
-            logger.info(f"[{bot_label}] tournament {tid} not found yet; skipped")
-            return []
-        raise
+    if rule is not None and rule.optional and not tournament_exists(client.token, tid):
+        logger.info(f"[{bot_label}] tournament {tid} not open yet; skipped")
+        return []
+    qs = client.get_all_open_questions_from_tournament(tid)
+    if seen_ids is not None:
+        seen_ids.update(str(q.id_of_question) for q in qs)
     now = datetime.now(timezone.utc)
     out = []
     for q in qs:
@@ -458,13 +473,24 @@ def main() -> None:
     verify_identities(bots)
     state = ledger_state(ledger_path)
     by_question: dict[tuple[str, int], list] = {}
-    plan: list[tuple[str, SeriesRule | None]] = [(t, None) for t in tournaments_for(args.mode)]
-    plan += list(series_for(args.mode, datetime.now(timezone.utc)).items())
+    # series tournaments first, so their question ids are known before the plain path
+    plan: list[tuple[str, SeriesRule | None]] = list(series_for(args.mode, datetime.now(timezone.utc)).items())
+    plan += [(t, None) for t in tournaments_for(args.mode)]
+    series_ids: set[str] = set()
     for bot in bots:
         for tid, rule in plan:
             if rule is not None and rule.primary_only and bot.bot_label != "gated":
                 continue
-            for q in pick_questions(bot.metaculus_client, tid, bot.bot_label, reforecast, state, rule):
+            picked = pick_questions(
+                bot.metaculus_client, tid, bot.bot_label, reforecast, state, rule,
+                seen_ids=series_ids if rule is not None else None,
+            )
+            if rule is None:
+                skipped = [q for q in picked if str(q.id_of_question) in series_ids]
+                for q in skipped:
+                    logger.info(f"[{bot.bot_label}] {q.page_url} also in a series tournament; its timing rule applies")
+                picked = [q for q in picked if str(q.id_of_question) not in series_ids]
+            for q in picked:
                 key = (str(q.id_of_question), 0)
                 entry = by_question.setdefault(key, [q.close_time or datetime.max.replace(tzinfo=timezone.utc), tid, q, []])
                 if bot not in entry[3]:  # same question in two tournaments -> still one forecast per bot

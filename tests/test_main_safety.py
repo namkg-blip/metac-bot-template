@@ -189,7 +189,7 @@ def test_series_only_in_tournament_mode_and_acx_needs_snapshot(monkeypatch):
 
 
 def test_window_selects_only_near_scoring_moment():
-    rule = main.SeriesRule(window_hours=48)
+    rule = main.SeriesRule(window_hours=48, optional=False)
     soon, later = _q(11, minutes_left=60 * 24), _q(12, minutes_left=60 * 24 * 5)
     got = main.pick_questions(ListClient([soon, later]), "market-pulse-27q1", "gated", False, (set(), {}), rule)
     assert [q.id_of_question for q in got] == [11]
@@ -199,30 +199,63 @@ def test_acx_window_uses_snapshot_not_close():
     from datetime import datetime, timedelta, timezone
 
     snap = datetime.now(timezone.utc) + timedelta(hours=30)
-    rule = main.SeriesRule(window_hours=72, snapshot=snap)
+    rule = main.SeriesRule(window_hours=72, snapshot=snap, optional=False)
     year_long = _q(13, minutes_left=60 * 24 * 300)
     got = main.pick_questions(ListClient([year_long]), "ACX2027", "gated", False, (set(), {}), rule)
     assert [q.id_of_question for q in got] == [13]
 
 
 def test_already_forecast_still_skipped_in_series():
-    rule = main.SeriesRule(window_hours=48)
+    rule = main.SeriesRule(window_hours=48, optional=False)
     done = _q(14, minutes_left=60, history=[{"x": 1}])
     assert main.pick_questions(ListClient([done]), "market-pulse-27q1", "gated", False, (set(), {}), rule) == []
 
 
-def test_missing_tournament_page_is_skipped_quietly():
+def test_missing_tournament_page_is_skipped_quietly(monkeypatch):
+    # the questions endpoint answers 400 for a tournament that does not exist yet
+    # (2026-12-03, market-pulse-27q1), so existence is checked on the project endpoint
+    calls = []
+
+    class Client:
+        token = "x"
+
+        def get_all_open_questions_from_tournament(self, tid):
+            calls.append(tid)
+            return []
+
+    monkeypatch.setattr(main, "tournament_exists", lambda token, tid: False)
+    assert main.pick_questions(Client(), "market-pulse-27q1", "gated", False, (set(), {}), main.SeriesRule()) == []
+    assert calls == []
+    main.pick_questions(Client(), "minibench", "gated", False, (set(), {}))  # plain path does not check
+    assert calls == ["minibench"]
+
+
+def test_tournament_exists_404_and_errors(monkeypatch):
     import requests
 
-    class Missing:
-        def get_all_open_questions_from_tournament(self, tid):
-            r = requests.Response()
-            r.status_code = 404
-            raise requests.exceptions.HTTPError("404 Client Error", response=r)
+    class R:
+        def __init__(self, code):
+            self.status_code = code
 
-    assert main.pick_questions(Missing(), "market-pulse-27q1", "gated", False, (set(), {}), main.SeriesRule()) == []
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.exceptions.HTTPError(str(self.status_code))
+
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: R(404))
+    assert main.tournament_exists("t", "market-pulse-27q1") is False
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: R(200))
+    assert main.tournament_exists("t", "market-pulse-26q4") is True
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: R(500))
     try:
-        main.pick_questions(Missing(), "minibench", "gated", False, (set(), {}))
-        raise AssertionError("a missing MiniBench page must not be silent")
+        main.tournament_exists("t", "market-pulse-26q4")
+        raise AssertionError("server errors must not be silent")
     except requests.exceptions.HTTPError:
         pass
+
+
+def test_seen_ids_collects_unfiltered_listing():
+    seen = set()
+    rule = main.SeriesRule(window_hours=48, optional=False)
+    far = _q(21, minutes_left=60 * 24 * 10)
+    assert main.pick_questions(ListClient([far]), "market-pulse-27q1", "gated", False, (set(), {}), rule, seen_ids=seen) == []
+    assert seen == {"21"}  # known as a series question even outside its window
