@@ -113,7 +113,7 @@ data/compare_summary.md 비교 요약
 | 예측 확인 | Metaculus > Settings > My Forecasting Bots > Switch to Bot Account > My Predictions |
 | 원장 확인 | 포크의 `data/forecasts.csv` (ERROR 로 시작하는 `final_prediction` 은 실패) |
 | 켜기·끄기 | 저장소 변수 `BOTS_ENABLED` 가 정확히 `true` 일 때만 예약 실행. 다른 값·삭제는 모두 꺼짐 |
-| 다른 시리즈 | 예약 실행(`--mode tournament`)이 MiniBench 와 함께 Market Pulse(이번 분기와 다음 분기 ID 를 자동 계산, `MARKET_PULSE_FROM` 이전 분기는 제외, 기본 27q1)와 ACX(저장소 변수 `ACX_TOURNAMENT_ID`, `ACX_SNAPSHOT_UTC` 둘 다 있을 때만)를 본다. 주 봇만, 점수 시점 전 창(`MARKET_PULSE_WINDOW_HOURS` 48, `ACX_WINDOW_HOURS` 72) 안에서 문항당 1회. 대회 페이지가 아직 없으면(404) 조용히 건너뜀. ACX 가 개막하면 대회 ID 와 기준 시각을 변수로 넣는다(관리 세션 알림) |
+| 다른 시리즈 | 예약 실행(`--mode tournament`)이 MiniBench 와 함께 Market Pulse(분기 ID 자동 계산: 이번 분기, 분기 초 14일엔 직전 분기, 분기 말 21일엔 다음 분기. `MARKET_PULSE_FROM` 이전 분기는 제외, 기본 27q1)와 ACX(`ACX_TOURNAMENT_ID`, 기본 ACX2027)를 본다. 대회가 아직 없으면 프로젝트 주소 404 로 알고 건너뜀. 주 봇만, 점수 시각(API 의 `spot_scoring_time`, 없으면 마감) 전 창(`MARKET_PULSE_WINDOW_HOURS` 12, `ACX_WINDOW_HOURS` 24) 안에서 문항당 1회, 실행당 최대 `SERIES_MAX_PER_RUN`(8)개. 다른 시리즈 쪽 오류나 설정 오류는 실행을 빨간색으로 표시하지만 MiniBench 는 계속 돈다. ACX 개막 때 대회 ID 가 ACX2027 이 아니면 저장소 변수로 바꾼다(관리 세션 알림) |
 | 다른 시리즈 목록 확인 | Actions > "Test Bot" > Run workflow 에서 `list_series=true`(`market_pulse_from=26q4` 로 하면 지금 분기도 봄). 모델 호출·게시 없음 |
 | 비교 봇만 끄기 | 저장소 변수 `DISABLE_NOGATE_BOT=true` |
 | 시즌 대회 켜기 | `ENABLE_SEASONAL=true`, 봄 시즌 ID 발표 후 `SEASONAL_TOURNAMENT_ID` 지정 |

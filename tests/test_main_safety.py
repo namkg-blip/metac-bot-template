@@ -167,48 +167,91 @@ def test_bold_answer_lines_parse():
 
 # ---- other series (Market Pulse, ACX), 2026-12-03
 
-def test_market_pulse_ids_follow_quarter_and_floor():
-    from datetime import datetime, timezone
-
-    assert main.market_pulse_ids(datetime(2026, 12, 3, tzinfo=timezone.utc)) == ["market-pulse-27q1"]
-    assert main.market_pulse_ids(datetime(2027, 2, 1, tzinfo=timezone.utc)) == ["market-pulse-27q1", "market-pulse-27q2"]
-
-
-def test_series_only_in_tournament_mode_and_acx_needs_snapshot(monkeypatch):
-    from datetime import datetime, timezone
-
-    now = datetime(2027, 1, 10, tzinfo=timezone.utc)
-    assert main.series_for("minibench", now) == {}
-    monkeypatch.setattr(main, "ACX_TOURNAMENT_ID", "ACX2027")
-    monkeypatch.setattr(main, "ACX_SNAPSHOT_UTC", "")
-    assert "ACX2027" not in main.series_for("tournament", now)
-    monkeypatch.setattr(main, "ACX_SNAPSHOT_UTC", "2027-01-17T07:59:00Z")
-    rule = main.series_for("tournament", now)["ACX2027"]
-    assert rule.primary_only and rule.snapshot.isoformat().startswith("2027-01-17")
-    assert "ACX2027" not in main.series_for("tournament", datetime(2027, 1, 18, tzinfo=timezone.utc))
-
-
-def test_window_selects_only_near_scoring_moment():
-    rule = main.SeriesRule(window_hours=48, optional=False)
-    soon, later = _q(11, minutes_left=60 * 24), _q(12, minutes_left=60 * 24 * 5)
-    got = main.pick_questions(ListClient([soon, later]), "market-pulse-27q1", "gated", False, (set(), {}), rule)
-    assert [q.id_of_question for q in got] == [11]
-
-
-def test_acx_window_uses_snapshot_not_close():
+def _sq(qid, close_minutes, spot_minutes=None, history=()):
+    """A question with an API spot_scoring_time (minutes from now)."""
     from datetime import datetime, timedelta, timezone
 
-    snap = datetime.now(timezone.utc) + timedelta(hours=30)
-    rule = main.SeriesRule(window_hours=72, snapshot=snap, optional=False)
-    year_long = _q(13, minutes_left=60 * 24 * 300)
+    q = _q(qid, minutes_left=close_minutes, history=history)
+    if spot_minutes is not None:
+        spot = datetime.now(timezone.utc) + timedelta(minutes=spot_minutes)
+        q.api_json["question"]["spot_scoring_time"] = spot.isoformat()
+    return q
+
+
+def test_market_pulse_ids_follow_quarter_edges_and_floor():
+    from datetime import datetime, timezone
+
+    utc = timezone.utc
+    assert main.market_pulse_ids(datetime(2026, 12, 3, tzinfo=utc)) == []  # 26q4 below floor, 27q1 looked up from 12-11
+    assert main.market_pulse_ids(datetime(2026, 12, 15, tzinfo=utc)) == ["market-pulse-27q1"]
+    assert main.market_pulse_ids(datetime(2027, 1, 5, tzinfo=utc)) == ["market-pulse-27q1"]  # prev 26q4 below floor
+    assert main.market_pulse_ids(datetime(2027, 2, 1, tzinfo=utc)) == ["market-pulse-27q1"]
+    assert main.market_pulse_ids(datetime(2027, 3, 20, tzinfo=utc)) == ["market-pulse-27q1", "market-pulse-27q2"]
+    assert main.market_pulse_ids(datetime(2027, 4, 3, tzinfo=utc)) == ["market-pulse-27q1", "market-pulse-27q2"]
+
+
+def test_bad_market_pulse_setting_does_not_stop_the_run(monkeypatch):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(main, "MARKET_PULSE_FROM", "2027q1")
+    main.SELECTION_PROBLEMS.clear()
+    out = main.series_for("tournament", datetime(2027, 1, 10, tzinfo=timezone.utc))
+    assert not any(t.startswith("market-pulse") for t in out) and "ACX2027" in out
+    assert any("Market Pulse setting" in p for p in main.SELECTION_PROBLEMS)
+    main.SELECTION_PROBLEMS.clear()
+
+
+def test_series_only_in_tournament_mode():
+    from datetime import datetime, timezone
+
+    assert main.series_for("minibench", datetime(2027, 1, 10, tzinfo=timezone.utc)) == {}
+
+
+def test_window_uses_spot_scoring_time_not_close():
+    rule = main.SeriesRule(window_hours=12, optional=False)
+    # close in 3 days, but scored in 5 hours (MP 26Q4 had 3 such questions)
+    early = _sq(11, close_minutes=60 * 72, spot_minutes=60 * 5)
+    # close in 6 hours, no spot field -> close time is the moment
+    plain = _sq(12, close_minutes=60 * 6)
+    # scored in 2 days -> not yet
+    later = _sq(13, close_minutes=60 * 60, spot_minutes=60 * 48)
+    got = main.pick_questions(ListClient([early, plain, later]), "market-pulse-27q1", "gated", False, (set(), {}), rule)
+    assert sorted(q.id_of_question for q in got) == [11, 12]
+
+
+def test_acx_year_long_question_scored_at_snapshot():
+    rule = main.SeriesRule(window_hours=24, optional=False)
+    year_long = _sq(14, close_minutes=60 * 24 * 300, spot_minutes=60 * 10)
     got = main.pick_questions(ListClient([year_long]), "ACX2027", "gated", False, (set(), {}), rule)
-    assert [q.id_of_question for q in got] == [13]
+    assert [q.id_of_question for q in got] == [14]
+
+
+def test_far_series_question_never_hits_history_check():
+    rule = main.SeriesRule(window_hours=12, optional=False)
+    far = _sq(15, close_minutes=60 * 24 * 30, spot_minutes=60 * 24 * 20)
+    far.api_json["question"].pop("my_forecasts")
+    main.SELECTION_PROBLEMS.clear()
+    assert main.pick_questions(ListClient([far]), "market-pulse-27q1", "gated", False, (set(), {}), rule) == []
+    assert main.SELECTION_PROBLEMS == []
 
 
 def test_already_forecast_still_skipped_in_series():
-    rule = main.SeriesRule(window_hours=48, optional=False)
-    done = _q(14, minutes_left=60, history=[{"x": 1}])
+    rule = main.SeriesRule(window_hours=12, optional=False)
+    done = _sq(16, close_minutes=60, history=[{"x": 1}])
     assert main.pick_questions(ListClient([done]), "market-pulse-27q1", "gated", False, (set(), {}), rule) == []
+
+
+def test_publish_refuses_after_scoring_deadline():
+    from datetime import datetime, timedelta, timezone
+
+    c = FakeClient()
+    q = _q(17, minutes_left=60 * 24 * 300)  # closes next year
+    try:
+        asyncio.run(main.publish(_report(q), c, datetime.now(timezone.utc) + timedelta(seconds=30)))
+        raise AssertionError("should have refused")
+    except RuntimeError:
+        pass
+    assert c.calls == []
 
 
 def test_missing_tournament_page_is_skipped_quietly(monkeypatch):

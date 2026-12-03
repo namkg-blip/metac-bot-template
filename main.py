@@ -120,10 +120,15 @@ def tournaments_for(mode: str) -> list[str]:
 #   - a tournament page that does not exist yet (404) is skipped quietly.
 
 MARKET_PULSE_FROM = os.getenv("MARKET_PULSE_FROM") or "27q1"
-MARKET_PULSE_WINDOW_HOURS = float(os.getenv("MARKET_PULSE_WINDOW_HOURS") or "48")
-ACX_TOURNAMENT_ID = os.getenv("ACX_TOURNAMENT_ID") or ""
-ACX_SNAPSHOT_UTC = os.getenv("ACX_SNAPSHOT_UTC") or ""
-ACX_WINDOW_HOURS = float(os.getenv("ACX_WINDOW_HOURS") or "72")
+MARKET_PULSE_WINDOW_HOURS = float(os.getenv("MARKET_PULSE_WINDOW_HOURS") or "12")
+ACX_TOURNAMENT_ID = (os.getenv("ACX_TOURNAMENT_ID") or "ACX2027").strip()
+SERIES_MAX_PER_RUN = int(os.getenv("SERIES_MAX_PER_RUN") or "8")  # spreads ACX's ~35 same-time questions over runs
+ACX_WINDOW_HOURS = float(os.getenv("ACX_WINDOW_HOURS") or "24")
+# Inspection r4: the scoring moment comes from the API field spot_scoring_time (Market
+# Pulse 26Q4 had 3 of 69 sub-questions scored before their close time; ACX questions
+# close at the end of the year but are scored at the January snapshot). The window is
+# short (hours before scoring) so the one forecast is close to the scoring moment and
+# a failed attempt can still be retried by the next 30-minute run.
 
 
 @dataclass(frozen=True)
@@ -132,11 +137,24 @@ class SeriesRule:
 
     primary_only: bool = True
     window_hours: float = 0.0
-    snapshot: datetime | None = None  # None: the question's own close time is the scoring moment
     optional: bool = True  # page may not exist yet
 
     def scoring_moment(self, q) -> datetime | None:
-        return self.snapshot or q.close_time
+        return spot_scoring_time(q) or q.close_time
+
+
+def spot_scoring_time(q) -> datetime | None:
+    """spot_scoring_time from the raw API record (forecasting-tools does not parse it)."""
+    j = getattr(q, "api_json", None) or {}
+    for src in (j.get("question") or {}, j):
+        v = src.get("spot_scoring_time") if isinstance(src, dict) else None
+        if v:
+            try:
+                d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    return None
 
 
 def _quarter_tag(year: int, quarter: int) -> str:
@@ -144,36 +162,46 @@ def _quarter_tag(year: int, quarter: int) -> str:
 
 
 def _tag_key(tag: str) -> tuple[int, int]:
-    yy, qq = tag.lower().split("q")
-    return int(yy), int(qq)
+    m = re.fullmatch(r"(\d{2})q([1-4])", tag.strip().lower())
+    if not m:
+        raise ValueError(f"MARKET_PULSE_FROM must look like 27q1, got {tag!r}")
+    return int(m.group(1)), int(m.group(2))
 
 
 def market_pulse_ids(now: datetime) -> list[str]:
-    """This quarter's and next quarter's Market Pulse slugs, from MARKET_PULSE_FROM on."""
+    """Market Pulse slugs to look at, from MARKET_PULSE_FROM on: this quarter; the previous
+    quarter during the first 14 days (its last questions can close just after the turn of
+    the quarter in UTC); the next quarter during the last 21 days (it may open early)."""
     q = (now.month - 1) // 3 + 1
-    tags = [_quarter_tag(now.year, q), _quarter_tag(now.year + (q == 4), 1 if q == 4 else q + 1)]
+    start = datetime(now.year, 3 * (q - 1) + 1, 1, tzinfo=timezone.utc)
+    nxt = datetime(now.year + (q == 4), 1 if q == 4 else 3 * q + 1, 1, tzinfo=timezone.utc)
+    tags = [_quarter_tag(now.year, q)]
+    if now - start < timedelta(days=14):
+        tags.insert(0, _quarter_tag(now.year - (q == 1), 4 if q == 1 else q - 1))
+    if nxt - now <= timedelta(days=21):
+        tags.append(_quarter_tag(nxt.year, (nxt.month - 1) // 3 + 1))
     floor = _tag_key(MARKET_PULSE_FROM)
     return [f"market-pulse-{t}" for t in tags if _tag_key(t) >= floor]
 
 
-def _parse_utc(value: str) -> datetime | None:
-    if not value:
-        return None
-    try:
-        d = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise SystemExit(f"ACX_SNAPSHOT_UTC is not an ISO time: {value!r}")
-    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
-
-
 def series_for(mode: str, now: datetime) -> dict[str, SeriesRule]:
-    """Extra tournaments for the scheduled run (mode 'tournament' only)."""
+    """Extra tournaments for the scheduled run (mode 'tournament' only). A bad setting
+    here is recorded as a selection problem (red run) but never stops MiniBench."""
     if mode != "tournament":
         return {}
-    out = {tid: SeriesRule(window_hours=MARKET_PULSE_WINDOW_HOURS) for tid in market_pulse_ids(now)}
-    snap = _parse_utc(ACX_SNAPSHOT_UTC)
-    if ACX_TOURNAMENT_ID and snap and now < snap:
-        out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS, snapshot=snap)
+    out: dict[str, SeriesRule] = {}
+    if MARKET_PULSE_WINDOW_HOURS <= 0 or ACX_WINDOW_HOURS <= 0:
+        SELECTION_PROBLEMS.append("series window hours must be > 0; series skipped")
+        logger.error("series window hours must be > 0; Market Pulse and ACX skipped")
+        return out
+    try:
+        for tid in market_pulse_ids(now):
+            out[tid] = SeriesRule(window_hours=MARKET_PULSE_WINDOW_HOURS)
+    except ValueError as e:
+        logger.error(f"Market Pulse skipped: {e}")
+        SELECTION_PROBLEMS.append(f"Market Pulse setting: {e}")
+    if ACX_TOURNAMENT_ID:
+        out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS)
     return out
 
 
@@ -269,6 +297,12 @@ def pick_questions(
     out = []
     for q in qs:
         key = (bot_label, str(q.id_of_question))
+        if rule is not None:
+            # series: decide on the timing window before anything else, so questions far
+            # from their scoring moment never reach the fail-closed history check
+            moment = rule.scoring_moment(q)
+            if moment is None or not (now < moment <= now + timedelta(hours=rule.window_hours)):
+                continue
         if not isinstance(q, SUPPORTED):
             logger.warning(f"[{bot_label}] skip {q.page_url}: unsupported type {type(q).__name__}")
             continue
@@ -282,13 +316,10 @@ def pick_questions(
             if failures.get(key, 0) >= MAX_ATTEMPTS:
                 logger.warning(f"[{bot_label}] skip {q.page_url}: failed {MAX_ATTEMPTS} times")
                 continue
-        if q.close_time and q.close_time - now < timedelta(minutes=MIN_MINUTES_BEFORE_CLOSE):
-            logger.warning(f"[{bot_label}] skip {q.page_url}: closes in under {MIN_MINUTES_BEFORE_CLOSE} min")
+        deadline = rule.scoring_moment(q) if rule is not None else q.close_time
+        if deadline and deadline - now < timedelta(minutes=MIN_MINUTES_BEFORE_CLOSE):
+            logger.warning(f"[{bot_label}] skip {q.page_url}: scoring/close in under {MIN_MINUTES_BEFORE_CLOSE} min")
             continue
-        if rule is not None and rule.window_hours:
-            moment = rule.scoring_moment(q)
-            if moment is None or not (now < moment <= now + timedelta(hours=rule.window_hours)):
-                continue  # not yet inside the forecasting window (or already past it)
         out.append(q)
     return out
 
@@ -327,9 +358,10 @@ class CommentFailed(RuntimeError):
     """The forecast was posted but its comment was not."""
 
 
-async def publish(report: ForecastReport, client: MetaculusClient) -> None:
+async def publish(report: ForecastReport, client: MetaculusClient, deadline: datetime | None = None) -> None:
     q = report.question
-    if q.close_time and (q.close_time - datetime.now(timezone.utc)).total_seconds() < PUBLISH_MIN_SECONDS_LEFT:
+    deadline = deadline or q.close_time
+    if deadline and (deadline - datetime.now(timezone.utc)).total_seconds() < PUBLISH_MIN_SECONDS_LEFT:
         raise RuntimeError(f"question closes before publish could finish; skipped {q.page_url}")
     # 1) forecast via the report type's own logic, with comment posting disabled.
     #    If this fails nothing is published and the next run decides again.
@@ -418,7 +450,8 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
     see the same research and the same moment."""
     ok = failed = 0
     started = time.monotonic()
-    for _, tid, q, bots in jobs:
+    for when, tid, q, bots in jobs:
+        deadline = when if when != datetime.max.replace(tzinfo=timezone.utc) else None
         if time.monotonic() - started > RUN_BUDGET_MINUTES * 60:
             logger.warning("run budget used up; remaining questions wait for the next run")
             break
@@ -426,7 +459,7 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
             try:
                 limit = QUESTION_TIMEOUT_MINUTES * 60
                 if q.close_time:
-                    limit = min(limit, (q.close_time - datetime.now(timezone.utc)).total_seconds() - 180)
+                    limit = min(limit, ((deadline or q.close_time) - datetime.now(timezone.utc)).total_seconds() - 180)
                 if limit <= 0:
                     raise RuntimeError("too close to the close time to start this question")
                 reports = await asyncio.wait_for(bot.forecast_questions([q], return_exceptions=True), timeout=limit)
@@ -436,7 +469,7 @@ async def run_all(jobs, publish_on: bool, ledger_path: Path) -> tuple[int, int]:
                 row = bot.ledger_row(r, tid, False)  # built before publishing so a bookkeeping bug cannot hide a publish
                 if publish_on:
                     try:
-                        await publish(r, bot.metaculus_client)
+                        await publish(r, bot.metaculus_client, deadline)
                     except CommentFailed:
                         row["published"] = 1  # the forecast exists; never forecast this question again
                         row["final_prediction"] = "hidden; COMMENT MISSING"
@@ -477,14 +510,31 @@ def main() -> None:
     plan: list[tuple[str, SeriesRule | None]] = list(series_for(args.mode, datetime.now(timezone.utc)).items())
     plan += [(t, None) for t in tournaments_for(args.mode)]
     series_ids: set[str] = set()
+    series_taken = 0
     for bot in bots:
         for tid, rule in plan:
             if rule is not None and rule.primary_only and bot.bot_label != "gated":
                 continue
-            picked = pick_questions(
-                bot.metaculus_client, tid, bot.bot_label, reforecast, state, rule,
-                seen_ids=series_ids if rule is not None else None,
-            )
+            try:
+                picked = pick_questions(
+                    bot.metaculus_client, tid, bot.bot_label, reforecast, state, rule,
+                    seen_ids=series_ids if rule is not None else None,
+                )
+            except Exception as e:
+                if rule is None:
+                    raise  # MiniBench / seasonal problems stay fatal, as before
+                # a Market Pulse / ACX problem must not stop MiniBench: record it (red run)
+                logger.error(f"[{bot.bot_label}] {tid} skipped: {type(e).__name__}: {_DIGITS.sub('#', sanitize(str(e)))[:200]}")
+                SELECTION_PROBLEMS.append(f"{bot.bot_label} {tid}: {type(e).__name__}")
+                continue
+            if rule is not None:
+                # earliest scoring first; at most SERIES_MAX_PER_RUN series questions a run
+                picked.sort(key=lambda q: rule.scoring_moment(q) or datetime.max.replace(tzinfo=timezone.utc))
+                room = max(0, SERIES_MAX_PER_RUN - series_taken)
+                if len(picked) > room:
+                    logger.info(f"[{bot.bot_label}] {tid}: {len(picked) - room} question(s) left for the next run (per-run cap)")
+                picked = picked[:room]
+                series_taken += len(picked)
             if rule is None:
                 skipped = [q for q in picked if str(q.id_of_question) in series_ids]
                 for q in skipped:
@@ -492,7 +542,9 @@ def main() -> None:
                 picked = [q for q in picked if str(q.id_of_question) not in series_ids]
             for q in picked:
                 key = (str(q.id_of_question), 0)
-                entry = by_question.setdefault(key, [q.close_time or datetime.max.replace(tzinfo=timezone.utc), tid, q, []])
+                # order by the moment that matters: the scoring time for series questions
+                when = (rule.scoring_moment(q) if rule is not None else q.close_time) or datetime.max.replace(tzinfo=timezone.utc)
+                entry = by_question.setdefault(key, [when, tid, q, []])
                 if bot not in entry[3]:  # same question in two tournaments -> still one forecast per bot
                     entry[3].append(bot)
     jobs = sorted(by_question.values(), key=lambda e: e[0])
@@ -500,7 +552,8 @@ def main() -> None:
         logger.info(f"[{b.bot_label}] {sum(b in e[3] for e in jobs)} question(s) to forecast")
     if args.list_only:
         for close, tid, q, bs in jobs:
-            print(f"{tid} | {q.page_url} | closes {close.isoformat()} | {type(q).__name__} | {','.join(b.bot_label for b in bs)}")
+            label = getattr(q, "group_question_option", None) or ""
+            print(f"{tid} | q{q.id_of_question} {label} | {q.page_url} | scored/closes {close.isoformat()} | {type(q).__name__} | {','.join(b.bot_label for b in bs)}")
         print(f"\nSelection problems: {len(SELECTION_PROBLEMS)}")
         sys.exit(1 if SELECTION_PROBLEMS else 0)
 

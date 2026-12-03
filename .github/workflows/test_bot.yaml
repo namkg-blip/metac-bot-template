@@ -53,9 +53,12 @@ jobs:
           LIST_MINIBENCH: ${{ github.event.inputs.list_minibench }}
           LIST_SERIES: ${{ github.event.inputs.list_series }}
           MARKET_PULSE_FROM: ${{ github.event.inputs.market_pulse_from }}
-          MARKET_PULSE_WINDOW_HOURS: ${{ github.event.inputs.list_series == 'true' && '2400' || '48' }}
+          MARKET_PULSE_WINDOW_HOURS: ${{ github.event.inputs.list_series == 'true' && '2400' || '12' }}
           ACX_TOURNAMENT_ID: ${{ vars.ACX_TOURNAMENT_ID }}
-          ACX_SNAPSHOT_UTC: ${{ vars.ACX_SNAPSHOT_UTC }}
+          ACX_WINDOW_HOURS: ${{ github.event.inputs.list_series == 'true' && '9000' || '24' }}
+          SERIES_MAX_PER_RUN: ${{ github.event.inputs.list_series == 'true' && '500' || '8' }}
+          ENABLE_SEASONAL: ${{ vars.ENABLE_SEASONAL }}
+          SEASONAL_TOURNAMENT_ID: ${{ vars.SEASONAL_TOURNAMENT_ID }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           METACULUS_TOKEN_NOGATE: ${{ secrets.METACULUS_TOKEN_NOGATE || secrets.METACULUS_TOKEN2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_TOKEN }}

@@ -53,7 +53,9 @@ jobs:
           DISABLE_NOGATE_BOT: ${{ vars.DISABLE_NOGATE_BOT }}
           MARKET_PULSE_FROM: ${{ vars.MARKET_PULSE_FROM }}
           ACX_TOURNAMENT_ID: ${{ vars.ACX_TOURNAMENT_ID }}
-          ACX_SNAPSHOT_UTC: ${{ vars.ACX_SNAPSHOT_UTC }}
+          MARKET_PULSE_WINDOW_HOURS: ${{ vars.MARKET_PULSE_WINDOW_HOURS }}
+          ACX_WINDOW_HOURS: ${{ vars.ACX_WINDOW_HOURS }}
+          SERIES_MAX_PER_RUN: ${{ vars.SERIES_MAX_PER_RUN }}
       - name: Commit ledger
         if: always()
         run: |
