@@ -96,24 +96,54 @@ async def call_llm(llm: GeneralLlm, prompt: str) -> str:
 # ------------------------------------------------------------- model config
 
 
-def llm_config() -> dict[str, GeneralLlm | str | None]:
-    """Pick models from env. Free path: GEMINI_API_KEY (Google AI Studio free tier).
+FREE_MODEL = "gemini/gemini-3.5-flash-lite"
+ANTHROPIC_DEFAULT_MODEL = "anthropic/claude-haiku-5-5"
+# 2026-12-03 user decision: Haiku 5.5 everywhere, Sonnet 5.5 only for the ACX contest
+ANTHROPIC_ACX_MODEL = "anthropic/claude-sonnet-5-5"
 
-    BOT_MODEL / BOT_RESEARCH_MODEL / BOT_PARSER_MODEL override the defaults.
-    """
+
+def provider() -> str:
+    """openrouter (donated credits) > anthropic (user's prepaid API balance) > gemini (free)."""
     if os.getenv("OPENROUTER_API_KEY"):
+        return "openrouter"
+    if os.getenv("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    return "gemini"
+
+
+def llm_config(force: str | None = None, default_model_override: str | None = None) -> dict[str, GeneralLlm | str | None]:
+    """Pick models. force="gemini" is the free fallback used when the Anthropic balance
+    runs out (see GateBot.switch_to_free). BOT_MODEL / BOT_RESEARCH_MODEL /
+    BOT_PARSER_MODEL override the defaults (not in the forced free fallback)."""
+    prov = force or provider()
+    if prov == "openrouter":
         default_model = "openrouter/openai/gpt-5.2"
         research_model = "openrouter/openai/gpt-5.2:online"
         parser_model = "openrouter/openai/gpt-5.2"
+    elif prov == "anthropic":
+        default_model = research_model = parser_model = ANTHROPIC_DEFAULT_MODEL
     else:
         # Free tier (checked in AI Studio 2026-11-29): Gemini 3.5 Flash Lite has 15 RPM /
         # 500 requests per day; the "flash-latest" alias has 0 free quota, Flash models 20/day.
-        default_model = research_model = parser_model = "gemini/gemini-3.5-flash-lite"
+        default_model = research_model = parser_model = FREE_MODEL
 
-    # GitHub Actions passes unset repository variables as "" -> treat empty as unset.
-    default_model = os.getenv("BOT_MODEL") or default_model
-    research_model = os.getenv("BOT_RESEARCH_MODEL") or research_model
-    parser_model = os.getenv("BOT_PARSER_MODEL") or parser_model
+    if not force:
+        # GitHub Actions passes unset repository variables as "" -> treat empty as unset.
+        default_model = os.getenv("BOT_MODEL") or default_model
+        research_model = os.getenv("BOT_RESEARCH_MODEL") or research_model
+        parser_model = os.getenv("BOT_PARSER_MODEL") or parser_model
+    if default_model_override:
+        default_model = default_model_override
+
+    def make(model: str, temperature: float, timeout: int, **extra) -> GeneralLlm:
+        kw: dict = dict(model=model, timeout=timeout, allowed_tries=3, **extra)
+        if model.startswith("anthropic/"):
+            # Claude 5.5 models reject non-default sampling parameters (400); thinking is
+            # adaptive by default and its tokens count toward max_tokens
+            kw["max_tokens"] = 16000
+        else:
+            kw["temperature"] = temperature
+        return GeneralLlm(**kw)
 
     research_kwargs: dict = {}
     if research_model.startswith("gemini/"):
@@ -121,13 +151,25 @@ def llm_config() -> dict[str, GeneralLlm | str | None]:
         research_kwargs["tools"] = [{"googleSearch": {}}]
 
     return {
-        "default": GeneralLlm(model=default_model, temperature=0.3, timeout=180, allowed_tries=3),
-        "summarizer": GeneralLlm(model=parser_model, temperature=0.0, timeout=120, allowed_tries=3),
-        "researcher": GeneralLlm(
-            model=research_model, temperature=0.1, timeout=240, allowed_tries=3, **research_kwargs
-        ),
-        "parser": GeneralLlm(model=parser_model, temperature=0.0, timeout=120, allowed_tries=3),
+        "default": make(default_model, 0.3, 180),
+        "summarizer": make(parser_model, 0.0, 120),
+        "researcher": make(research_model, 0.1, 240, **research_kwargs),
+        "parser": make(parser_model, 0.0, 120),
     }
+
+
+_CREDIT_PATTERNS = ("credit balance", "billing", "spend limit", "spending limit", "usage limit", "insufficient credit")
+CREDIT_EXHAUSTED = False  # set once per process; every bot then switches to the free model
+
+
+def is_credit_error(e: BaseException) -> bool:
+    msg = str(e).lower()
+    return any(p in msg for p in _CREDIT_PATTERNS)
+
+
+def mark_credit_exhausted() -> None:
+    global CREDIT_EXHAUSTED
+    CREDIT_EXHAUSTED = True
 
 
 def research_sources() -> list[str]:
@@ -345,6 +387,37 @@ class GateBot(ForecastBot):
     def _llm_config_defaults(cls) -> dict[str, str | GeneralLlm | None]:
         return llm_config()
 
+    # ------------------------------------------------------------ paid balance fallback
+    # 2026-12-03 user question: "잔고가 바닥나면 알아서 무료모델로 변경되나?" When the
+    # Anthropic API answers that the credit balance (or the Console spend limit) is used
+    # up, every bot in this run switches to the free Gemini model and the run goes on.
+    # The next run tries Anthropic again (one failed call), so a topped-up balance is
+    # picked up automatically.
+
+    def get_llm(self, purpose="default", guarantee_type=None):
+        if CREDIT_EXHAUSTED and not getattr(self, "_on_free", False):
+            self.switch_to_free()
+        return super().get_llm(purpose, guarantee_type)
+
+    def switch_to_free(self) -> None:
+        self._on_free = True
+        if not os.getenv("GEMINI_API_KEY"):
+            logger.error("paid model unavailable and no GEMINI_API_KEY for the free fallback")
+            return
+        self._llms.update(llm_config(force="gemini"))
+        logger.warning(f"[{self.bot_label}] paid balance used up: switched to the free model {FREE_MODEL}")
+
+    async def ask(self, purpose: str, prompt: str) -> str:
+        llm = self.get_llm(purpose, "llm")
+        try:
+            return await call_llm(llm, prompt)
+        except Exception as e:
+            if getattr(self, "_on_free", False) or not is_credit_error(e):
+                raise
+            mark_credit_exhausted()
+            self.switch_to_free()
+            return await call_llm(self.get_llm(purpose, "llm"), prompt)
+
     # ------------------------------------------------------------ research
 
     async def run_research(self, question: MetaculusQuestion) -> str:
@@ -384,7 +457,7 @@ class GateBot(ForecastBot):
                             Today is {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.
                             """
                         )
-                        txt = await call_llm(self.get_llm("researcher", "llm"), prompt)
+                        txt = await self.ask("researcher", prompt)
                         parts.append(f"## Web search notes\n{txt}")
                 except Exception as e:  # one source failing must not kill the question
                     logger.warning(f"research source {src} failed for {question.page_url}: {e}")
@@ -405,8 +478,7 @@ class GateBot(ForecastBot):
 
     async def _sample(self, q: MetaculusQuestion, prompt: str, research: str, parse_and_range):
         """One forecast sample with gate (and one retry when enforced)."""
-        llm = self.get_llm("default", "llm")
-        text = await call_llm(llm, prompt)
+        text = await self.ask("default", prompt)
         value, rng = await parse_and_range(text)
         g1 = run_gate(text, research, _criteria_text(q), rng, _question_block(q), (q.question_text or "") + _group_label(q))
         final_text, final_value, g_final, retry_ok = text, value, g1, False
@@ -426,7 +498,7 @@ class GateBot(ForecastBot):
                 {text}
                 """
             )
-            text2 = await call_llm(llm, retry_prompt)
+            text2 = await self.ask("default", retry_prompt)
             value2, rng2 = await parse_and_range(text2)
             g2 = run_gate(text2, research, _criteria_text(q), rng2, _question_block(q), (q.question_text or "") + _group_label(q))
             if value2 is not None:
@@ -439,8 +511,8 @@ class GateBot(ForecastBot):
             # Both bots get one retry when the final answer cannot be read at all, so a
             # format failure is not what separates them. Only the gated bot retries on
             # evidence findings.
-            text2 = await call_llm(
-                llm,
+            text2 = await self.ask(
+                "default",
                 f"{prompt}\n\n---\nYour previous answer could not be read: {rng.detail}. "
                 f"Rewrite it and end with the final answer lines exactly as specified.\n"
                 f"Previous answer:\n{text}",

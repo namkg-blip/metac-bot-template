@@ -61,7 +61,7 @@ from forecasting_tools import (  # noqa: E402
     NumericQuestion,
 )
 
-from gatebot.bot import GateBot  # noqa: E402
+from gatebot.bot import ANTHROPIC_ACX_MODEL, GateBot, llm_config, provider  # noqa: E402
 from gatebot.ledger import LEDGER_PATH, append_rows  # noqa: E402
 
 dotenv.load_dotenv()
@@ -90,8 +90,8 @@ def check_env() -> None:
     problems = []
     if not os.getenv("METACULUS_TOKEN"):
         problems.append("METACULUS_TOKEN missing")
-    if not (os.getenv("GEMINI_API_KEY") or os.getenv("OPENROUTER_API_KEY")):
-        problems.append("set GEMINI_API_KEY (free) or OPENROUTER_API_KEY")
+    if not (os.getenv("GEMINI_API_KEY") or os.getenv("OPENROUTER_API_KEY") or os.getenv("ANTHROPIC_API_KEY")):
+        problems.append("set GEMINI_API_KEY (free), OPENROUTER_API_KEY or ANTHROPIC_API_KEY")
     if problems:
         raise SystemExit("Setup problems: " + "; ".join(problems))
 
@@ -138,6 +138,7 @@ class SeriesRule:
     primary_only: bool = True
     window_hours: float = 0.0
     optional: bool = True  # page may not exist yet
+    model: str | None = None  # main forecasting model for this tournament (ACX: Sonnet 5.5)
 
     def scoring_moment(self, q) -> datetime | None:
         return spot_scoring_time(q) or q.close_time
@@ -201,7 +202,10 @@ def series_for(mode: str, now: datetime) -> dict[str, SeriesRule]:
         logger.error(f"Market Pulse skipped: {e}")
         SELECTION_PROBLEMS.append(f"Market Pulse setting: {e}")
     if ACX_TOURNAMENT_ID:
-        out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS)
+        # 2026-12-03 user decision: ACX (the largest prize, against strong humans) on
+        # Sonnet 5.5 when the Anthropic key is in use; everything else stays on Haiku 5.5
+        acx_model = ANTHROPIC_ACX_MODEL if provider() == "anthropic" else None
+        out[ACX_TOURNAMENT_ID] = SeriesRule(window_hours=ACX_WINDOW_HOURS, model=acx_model)
     return out
 
 
@@ -382,29 +386,31 @@ async def publish(report: ForecastReport, client: MetaculusClient, deadline: dat
 
 # ------------------------------------------------------------------ run
 
+BOT_COMMON = dict(
+    research_reports_per_question=1,
+    predictions_per_research_report=int(os.getenv("SAMPLES_PER_QUESTION") or "3"),
+    use_research_summary_to_forecast=False,
+    publish_reports_to_metaculus=False,  # main.publish does it: forecast, then comment
+    folder_to_save_reports_to=None,
+    skip_previously_forecasted_questions=False,  # selection is done in pick_questions
+    extra_metadata_in_explanation=True,
+    enable_summarize_research=False,
+)
+
+
 def build_bots() -> list[GateBot]:
-    common = dict(
-        research_reports_per_question=1,
-        predictions_per_research_report=int(os.getenv("SAMPLES_PER_QUESTION") or "3"),
-        use_research_summary_to_forecast=False,
-        publish_reports_to_metaculus=False,  # main.publish does it: forecast, then comment
-        folder_to_save_reports_to=None,
-        skip_previously_forecasted_questions=False,  # selection is done in pick_questions
-        extra_metadata_in_explanation=True,
-        enable_summarize_research=False,
-    )
     bots = [
         GateBot(
             gate_enabled=True,
             bot_label="gated",
             metaculus_client=MetaculusClient(token=os.environ["METACULUS_TOKEN"]),
-            **common,
+            **BOT_COMMON,
         )
     ]
     tok2 = os.getenv("METACULUS_TOKEN_NOGATE")
     if tok2 and not _env_true("DISABLE_NOGATE_BOT"):
         bots.append(
-            GateBot(gate_enabled=False, bot_label="ungated", metaculus_client=MetaculusClient(token=tok2), **common)
+            GateBot(gate_enabled=False, bot_label="ungated", metaculus_client=MetaculusClient(token=tok2), **BOT_COMMON)
         )
     for b in bots:
         disable_post_retries(b.metaculus_client)
@@ -511,6 +517,20 @@ def main() -> None:
     plan += [(t, None) for t in tournaments_for(args.mode)]
     series_ids: set[str] = set()
     series_taken = 0
+    model_bots: dict[str, GateBot] = {}
+
+    def bot_for(bot: GateBot, rule: SeriesRule | None) -> GateBot:
+        """Same account and gate, different main model (ACX on Sonnet)."""
+        if rule is None or not rule.model:
+            return bot
+        if rule.model not in model_bots:
+            alt = GateBot(
+                gate_enabled=bot.gate_enabled, bot_label=bot.bot_label, metaculus_client=bot.metaculus_client,
+                llms=llm_config(default_model_override=rule.model), **BOT_COMMON,
+            )
+            model_bots[rule.model] = alt
+        return model_bots[rule.model]
+
     for bot in bots:
         for tid, rule in plan:
             if rule is not None and rule.primary_only and bot.bot_label != "gated":
@@ -540,13 +560,14 @@ def main() -> None:
                 for q in skipped:
                     logger.info(f"[{bot.bot_label}] {q.page_url} also in a series tournament; its timing rule applies")
                 picked = [q for q in picked if str(q.id_of_question) not in series_ids]
+            runner = bot_for(bot, rule)
             for q in picked:
                 key = (str(q.id_of_question), 0)
                 # order by the moment that matters: the scoring time for series questions
                 when = (rule.scoring_moment(q) if rule is not None else q.close_time) or datetime.max.replace(tzinfo=timezone.utc)
                 entry = by_question.setdefault(key, [when, tid, q, []])
-                if bot not in entry[3]:  # same question in two tournaments -> still one forecast per bot
-                    entry[3].append(bot)
+                if runner not in entry[3] and not any(b.bot_label == runner.bot_label for b in entry[3]):
+                    entry[3].append(runner)  # same question in two tournaments -> still one forecast per account
     jobs = sorted(by_question.values(), key=lambda e: e[0])
     for b in bots:
         logger.info(f"[{b.bot_label}] {sum(b in e[3] for e in jobs)} question(s) to forecast")
