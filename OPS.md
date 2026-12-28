@@ -11,7 +11,7 @@
 | Secrets | `METACULUS_TOKEN`, `METACULUS_TOKEN2`, `GEMINI_TOKEN`, `ASKNEWS_API_KEY` 입력됨(목록 화면으로 확인). OpenRouter 없음 |
 | AskNews | 2026-11-29 사용자가 Metaculus 와 같은 이메일로 가입(환영 메일: 지갑에 15달러 API 크레딧). 같은 날 봇 제작자 무료 사용 신청 메일 발송(보낸편지함 확인), 승인 답장 대기. 같은 날 사용자가 API 키를 만들어 `ASKNEWS_API_KEY` Secret 에 입력함 |
 | 참가 양식 | 첫 부분 제출 완료(크레딧 No) |
-| 예약 실행 | **켜짐** (2026-11-29 22시 KST `BOTS_ENABLED=true`, 사용자가 GitHub 본인 확인). 매시 11분·41분(UTC). 2026-12-03 22:38 KST 무렵 `ENABLE_SEASONAL=true` 저장(사용자 지시), 이후 가을 시즌(대회 ID 33121, fall-futureeval-2026) + MiniBench + 다른 시리즈. 켠 뒤 첫 실행(수동 109회차, 14:03 UTC, 커밋 bc3beb7)은 성공·오류 0, 33121·MiniBench 조회 정상이나 열린 문항 0개(가을 시즌 문항은 하루 2~5개가 3시간 창으로 열림), ACX2027 은 아직 없음. 같은 날 11:56 UTC 이후 예약 실행이 2시간 넘게 없었음(포크 예약 지연, 비활성화 안내 없음) 가동 시점 MiniBench 열린 문항 0개. 가동 후 첫 예약 실행(12회차, 13:42 UTC 시작, 33초)은 모든 단계 성공 |
+| 예약 실행 | **켜짐** (2026-11-29 22시 KST `BOTS_ENABLED=true`, 사용자가 GitHub 본인 확인). 2026-12-28 사용자 결정으로 10분 간격(매시 3분부터, 이전 11분·41분). 2026-12-03 22:38 KST 무렵 `ENABLE_SEASONAL=true` 저장(사용자 지시), 이후 가을 시즌(대회 ID 33121, fall-futureeval-2026) + MiniBench + 다른 시리즈. 켠 뒤 첫 실행(수동 109회차, 14:03 UTC, 커밋 bc3beb7)은 성공·오류 0, 33121·MiniBench 조회 정상이나 열린 문항 0개(가을 시즌 문항은 하루 2~5개가 3시간 창으로 열림), ACX2027 은 아직 없음. 같은 날 11:56 UTC 이후 예약 실행이 2시간 넘게 없었음(포크 예약 지연, 비활성화 안내 없음) 가동 시점 MiniBench 열린 문항 0개. 가동 후 첫 예약 실행(12회차, 13:42 UTC 시작, 33초)은 모든 단계 성공 |
 | 시험 구역 | 6회 실행. 4회차에서 실제 예측+비공개 댓글 게시 확인(문항 43323, 봇 계정으로 확인). 5회차는 조사 실패로 0건(정상적으로 게시 안 함). 6회차(AskNews 키 입력 후, 실행 46258755778)는 10문항 x 봇 2개 = 20건 모두 `published=True`, 오류 줄 없음(로그로 확인). 조사 출처별 비율은 원장 산출물로 아직 확인 안 함 |
 | 막힌 점 | 없음. 남은 관문은 인스펙션 2회전. AskNews 는 환영 크레딧으로 돌고 있으며 무료 사용 승인 답장은 대기 중(크레딧 소진 전에 확인) |
 | 인스펙션 | 2회전으로 종료(회전 상한 2회). 1회전 시정 30건, 2회전 심사위원 74점·상 0건, 중 지적 수용분 시정(`inspection/DECISIONS.md`). 시정 뒤 무변경 확인(시험 구역 실행, MiniBench 목록 확인) 후 가동 |
@@ -38,7 +38,7 @@ gatebot/ledger.py       문항별 CSV 원장
 scripts/compare_gate.py 게이트 유무 점수 비교
 tests/                  오프라인 시험 (네트워크·키 불필요)
 .github/workflows/
-  run_bots.yaml         매시 11분·41분 예약 실행(30분 간격), 원장 커밋
+  run_bots.yaml         10분 간격 예약 실행(매시 3·13·23·33·43·53분), 원장 커밋
   test_bot.yaml         수동. 봇 시험 구역(채점 없음)에서 실행
   compare_gate.yaml     매주 월요일 비교 결과 커밋
   ci.yaml               push 마다 오프라인 시험
@@ -117,6 +117,7 @@ data/compare_summary.md 비교 요약
 | 할 일 | 방법 |
 |---|---|
 | 돌고 있는지 확인 | 포크 > Actions > "Forecast (gated + ungated bots)" 최근 실행이 초록색인지 |
+| 예약 누락·놓친 문항 확인 | `python scripts/check_schedule.py` (기본 최근 26시간, `--since 2026-12-28T09:00Z` 로 구간 지정). 실행 횟수·최장 간격·실패·놓친 문항을 출력하고 이상이 있으면 종료코드 1. GitHub 가 건너뛴 예약은 실패로 남지 않으므로 초록색만 봐서는 모른다 |
 | 예측 확인 | Metaculus > Settings > My Forecasting Bots > Switch to Bot Account > My Predictions |
 | 원장 확인 | 포크의 `data/forecasts.csv` (ERROR 로 시작하는 `final_prediction` 은 실패) |
 | 켜기·끄기 | 저장소 변수 `BOTS_ENABLED` 가 정확히 `true` 일 때만 예약 실행. 다른 값·삭제는 모두 꺼짐 |

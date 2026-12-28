@@ -3,10 +3,10 @@ name: Forecast (gated + ungated bots)
 on:
   workflow_dispatch:
   schedule:
-    # Questions stay open 3 hours (was 1.5 h). Two entries per hour; GitHub may delay or drop
-    # scheduled runs, so two entries give slack. Already-forecasted questions are skipped.
-    - cron: "11 * * * *"
-    - cron: "41 * * * *"
+    # Questions stay open 3 hours (was 1.5 h). GitHub may delay or drop scheduled runs: from
+    # 2026-12-24 only 8 or 9 of 48 a day arrived and 8 questions were missed, so every 10
+    # minutes since 2026-12-28. Already-forecasted questions are skipped before any model call.
+    - cron: "3,13,23,33,43,53 * * * *"
 
 concurrency:
   group: forecast-bots
