@@ -6,7 +6,9 @@ on:
     - cron: "30 3 * * 1" # weekly, Monday 03:30 UTC
 
 concurrency:
-  group: forecast-bots  # same group as the forecasting runs: both push data/
+  # Own group: only one run can wait in a group, so a forecast run every 10 minutes would
+  # cancel a waiting comparison. Both push data/, but different files, and the push retries.
+  group: compare-gate
   cancel-in-progress: false
 
 permissions:

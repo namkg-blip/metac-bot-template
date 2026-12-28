@@ -79,7 +79,10 @@ def main() -> int:
             break
     window = [r for r in runs.values() if parse(r["created_at"]) >= since]
     forecast = [r for r in window if r["path"].startswith(".github/workflows/run_bots.yaml")]
-    bad = [r for r in window if r["status"] == "completed" and r["conclusion"] != "success"]
+    bad = [r for r in window if r["status"] == "completed" and r["conclusion"] not in ("success", "cancelled")]
+    # A run that waits behind a long run is replaced by the next one: harmless, so not a failure.
+    cancelled = [r for r in window if r["conclusion"] == "cancelled"]
+    forecast = [r for r in forecast if r["conclusion"] != "cancelled"]
     gap, a, b = longest_gap([parse(r["created_at"]) for r in forecast], since, now)
 
     ledger = csv.DictReader(io.StringIO(fetch(LEDGER)))
@@ -101,7 +104,7 @@ def main() -> int:
         print(f"  {day} {event}: {n} forecast runs")
     hours = (now - since).total_seconds() / 3600
     print(f"forecast runs: {len(forecast)} in {hours:.0f} h; longest gap {gap:.1f} h ({a:%m-%d %H:%M} to {b:%m-%d %H:%M})")
-    print(f"runs not successful: {len(bad)}")
+    print(f"runs not successful: {len(bad)}; replaced while waiting: {len(cancelled)}")
     for r in bad:
         print(f"  {r['name']} {r['created_at']} {r['conclusion']} {r['html_url']}")
     print(f"missed questions: {len(missed)}")
